@@ -17,7 +17,10 @@ export const WORK_ORDER_CHAT_PROJECT_STATUSES = new Set([
   'material_planning',
   'production',
   'work_order',
-  'completed'
+  'completed',
+  'closed',
+  'delivered',
+  'dispatched'
 ]);
 
 export const ACTIVE_CHAT_PROJECT_STATUSES = new Set([
@@ -44,7 +47,15 @@ export const isWorkOrder100PercentDone = (
   const pId = project._id ? project._id.toString() : String(project.id || '');
   const status = String(project.status || '').trim().toLowerCase();
 
-  if (status === 'completed' || closedIds.has(pId)) return true;
+  if (
+    status === 'completed' ||
+    status === 'closed' ||
+    status === 'delivered' ||
+    status === 'dispatched' ||
+    closedIds.has(pId)
+  ) {
+    return true;
+  }
   if (Number(project.progressPercentage) >= 100) return true;
 
   if (!Array.isArray(slabs) || slabs.length === 0) {
@@ -57,7 +68,27 @@ export const isWorkOrder100PercentDone = (
 
   for (const slab of slabs) {
     const sId = slab._id ? slab._id.toString() : String(slab.id || '');
-    const pieces = piecesBySlab.get(sId) || slab.pieces || [];
+    const rawPieces = piecesBySlab.get(sId) || slab.pieces || [];
+    // Collapse accidental concurrent duplicate default pieces so phantom duplicates cannot hold a completed order in Active
+    const dedupMap = new Map<string, any>();
+    for (const pc of rawPieces) {
+      const pcId = pc._id ? pc._id.toString() : String(pc.id || '');
+      const pcLogs = logsByPiece.get(pcId) || pc.logs || [];
+      const hasSig = pc.pieceNumber != null || pc.productName;
+      const key = hasSig
+        ? `${pc.pieceNumber ?? ''}__${String(pc.productName || '').trim().toLowerCase()}__${String(pc.size || '').trim().toLowerCase()}`
+        : pcId;
+      const prev = dedupMap.get(key);
+      if (!prev) {
+        dedupMap.set(key, pc);
+      } else {
+        const prevLogs = logsByPiece.get(prev._id ? prev._id.toString() : String(prev.id || '')) || prev.logs || [];
+        if ((pcLogs.length > prevLogs.length) || (pc.status === 'completed' && prev.status !== 'completed')) {
+          dedupMap.set(key, pc);
+        }
+      }
+    }
+    const pieces = Array.from(dedupMap.values());
     const totalSubPieces = pieces.length > 0 ? pieces.length : 1;
 
     const reqStages =
@@ -110,7 +141,7 @@ export const isWorkOrder100PercentDone = (
           const lStage = (String(l.stage || '').split(' - ')[0] || '').replace(' Work', '').trim();
           return (
             (lStage === stageName || lStage.startsWith(stageName)) &&
-            (l.status === 'completed' || l.status === 'approved')
+            (l.status === 'completed' || l.status === 'approved' || l.approvalStatus === 'approved')
           );
         });
 

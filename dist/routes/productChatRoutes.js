@@ -115,8 +115,8 @@ const getWorkOrderChatMaps = async (db) => {
                 .toArray(),
             db.collection('ProjectClosure').find({}, { projection: { projectId: 1, status: 1 } }).toArray(),
             db.collection('Slab').find({}, { projection: { projectId: 1, status: 1, requiredStages: 1 } }).toArray(),
-            db.collection('Piece').find({}, { projection: { slabId: 1, stage: 1, status: 1 } }).toArray(),
-            db.collection('PieceLog').find({}, { projection: { pieceId: 1, stage: 1, status: 1 } }).toArray()
+            db.collection('Piece').find({}, { projection: { slabId: 1, stage: 1, status: 1, pieceNumber: 1, productName: 1, size: 1 } }).toArray(),
+            db.collection('PieceLog').find({}, { projection: { pieceId: 1, stage: 1, status: 1, approvalStatus: 1 } }).toArray()
         ]);
         for (const c of rawClosures) {
             if (c.projectId && (!c.status || c.status === 'closed')) {

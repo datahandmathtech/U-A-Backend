@@ -6,6 +6,8 @@ const authMiddleware_1 = require("../middlewares/authMiddleware");
 const fastCache_1 = require("../utils/fastCache");
 const projectSync_1 = require("../utils/projectSync");
 const router = (0, express_1.Router)();
+// Coalesce concurrent slab loads per project so slow networks never race to double-create default pieces
+const inFlightSlabLoads = new Map();
 // Get all projects with slabs and pieces hierarchy for deduction selection
 router.get('/project-hierarchy', authMiddleware_1.authenticate, async (req, res) => {
     try {
@@ -382,425 +384,459 @@ router.get('/pieces', authMiddleware_1.authenticate, async (req, res) => {
 router.get('/project/:projectId', authMiddleware_1.authenticate, async (req, res) => {
     try {
         const { projectId } = req.params;
-        const cacheKey = `slabs_project_v3_${projectId}`;
+        const projectIdStr = String(projectId);
+        const cacheKey = `slabs_project_v3_${projectIdStr}`;
         const cached = fastCache_1.fastCache.get(cacheKey);
         if (cached)
             return res.json(cached);
-        let slabs = [];
-        const mongoose = require('mongoose');
-        let db = mongoose.connection?.db;
-        if (db) {
-            try {
-                const slabProjObjId = mongoose.Types.ObjectId.isValid(projectId) ? new mongoose.Types.ObjectId(projectId) : null;
-                const slabProjFilter = slabProjObjId
-                    ? { $or: [{ projectId: String(projectId) }, { projectId: slabProjObjId }] }
-                    : { projectId: String(projectId) };
-                const rawSlabs = await db.collection('Slab').find(slabProjFilter).sort({ createdAt: 1 }).toArray();
-                const slabIds = rawSlabs.map((s) => s._id.toString());
-                const slabObjIds = rawSlabs.map((s) => s._id);
-                const rawPieces = await db.collection('Piece').find({
-                    $or: [
-                        { slabId: { $in: slabIds } },
-                        { slabId: { $in: slabObjIds } }
-                    ]
-                }).sort({ pieceNumber: 1 }).toArray();
-                const pieceIds = rawPieces.map((p) => p._id.toString());
-                const pieceObjIds = rawPieces.map((p) => p._id);
-                const rawPieceLogs = await db.collection('PieceLog').find({
-                    $or: [
-                        { pieceId: { $in: pieceIds } },
-                        { pieceId: { $in: pieceObjIds } }
-                    ]
-                }).sort({ createdAt: -1 }).toArray();
-                const pieceLogMap = new Map();
-                const seenPieceStageKey = new Set();
-                const duplicatePieceLogIds = [];
-                rawPieceLogs.forEach((l) => {
-                    const pk = l.pieceId?.toString();
-                    if (!pk)
-                        return;
-                    const rawStg = String(l.stage || 'Production').replace(' Work', '').trim();
-                    const normStage = rawStg.startsWith('Polishing') ? 'Polishing' : (rawStg.startsWith('Bridge Cutting') ? 'Bridge Cutting' : rawStg);
-                    const dedupKey = `${pk}__${normStage.toLowerCase()}`;
-                    if (!pieceLogMap.has(pk))
-                        pieceLogMap.set(pk, []);
-                    let effectiveEndTime = l.endTime || l.createdAt || null;
-                    let effectiveStartTime = l.startTime || null;
-                    if (l.endTime && l.createdAt && new Date(l.endTime).getTime() - new Date(l.createdAt).getTime() > 60000) {
-                        effectiveEndTime = l.createdAt;
-                        db.collection('PieceLog').updateOne({ _id: l._id }, { $set: { endTime: l.createdAt } }).catch(() => { });
-                    }
-                    if (l.startTime && l.createdAt && new Date(l.startTime).getTime() - new Date(l.createdAt).getTime() > 60000) {
-                        effectiveStartTime = l.createdAt;
-                        db.collection('PieceLog').updateOne({ _id: l._id }, { $set: { startTime: l.createdAt } }).catch(() => { });
-                    }
-                    if (seenPieceStageKey.has(dedupKey)) {
-                        const existingEntry = pieceLogMap.get(pk).find((x) => x.stage === normStage);
-                        if (existingEntry) {
-                            if (!existingEntry.endPhotoUrl && (l.endPhotoUrl || l.startPhotoUrl)) {
-                                existingEntry.endPhotoUrl = l.endPhotoUrl || l.startPhotoUrl;
-                                existingEntry.startPhotoUrl = l.startPhotoUrl || l.endPhotoUrl;
-                            }
-                            if (!existingEntry.machineId && l.machineId) {
-                                existingEntry.machineId = l.machineId.toString();
-                            }
+        const existingFlight = inFlightSlabLoads.get(projectIdStr);
+        if (existingFlight) {
+            const result = await existingFlight;
+            return res.json(result);
+        }
+        const loadPromise = (async () => {
+            let slabs = [];
+            const mongoose = require('mongoose');
+            let db = mongoose.connection?.db;
+            if (db) {
+                try {
+                    const slabProjObjId = mongoose.Types.ObjectId.isValid(projectIdStr) ? new mongoose.Types.ObjectId(projectIdStr) : null;
+                    const slabProjFilter = slabProjObjId
+                        ? { $or: [{ projectId: projectIdStr }, { projectId: slabProjObjId }] }
+                        : { projectId: projectIdStr };
+                    const rawSlabs = await db.collection('Slab').find(slabProjFilter).sort({ createdAt: 1 }).toArray();
+                    const slabIds = rawSlabs.map((s) => s._id.toString());
+                    const slabObjIds = rawSlabs.map((s) => s._id);
+                    const rawPieces = await db.collection('Piece').find({
+                        $or: [
+                            { slabId: { $in: slabIds } },
+                            { slabId: { $in: slabObjIds } }
+                        ]
+                    }).sort({ pieceNumber: 1, createdAt: 1 }).toArray();
+                    const pieceIds = rawPieces.map((p) => p._id.toString());
+                    const pieceObjIds = rawPieces.map((p) => p._id);
+                    const rawPieceLogs = await db.collection('PieceLog').find({
+                        $or: [
+                            { pieceId: { $in: pieceIds } },
+                            { pieceId: { $in: pieceObjIds } }
+                        ]
+                    }).sort({ createdAt: -1 }).toArray();
+                    const pieceLogMap = new Map();
+                    const seenPieceStageKey = new Set();
+                    const duplicatePieceLogIds = [];
+                    rawPieceLogs.forEach((l) => {
+                        const pk = l.pieceId?.toString();
+                        if (!pk)
+                            return;
+                        const rawStg = String(l.stage || 'Production').replace(' Work', '').trim();
+                        const normStage = rawStg.startsWith('Polishing') ? 'Polishing' : (rawStg.startsWith('Bridge Cutting') ? 'Bridge Cutting' : rawStg);
+                        const dedupKey = `${pk}__${normStage.toLowerCase()}`;
+                        if (!pieceLogMap.has(pk))
+                            pieceLogMap.set(pk, []);
+                        let effectiveEndTime = l.endTime || l.createdAt || null;
+                        let effectiveStartTime = l.startTime || null;
+                        if (l.endTime && l.createdAt && new Date(l.endTime).getTime() - new Date(l.createdAt).getTime() > 60000) {
+                            effectiveEndTime = l.createdAt;
+                            db.collection('PieceLog').updateOne({ _id: l._id }, { $set: { endTime: l.createdAt } }).catch(() => { });
                         }
-                        duplicatePieceLogIds.push(l._id);
-                        return;
+                        if (l.startTime && l.createdAt && new Date(l.startTime).getTime() - new Date(l.createdAt).getTime() > 60000) {
+                            effectiveStartTime = l.createdAt;
+                            db.collection('PieceLog').updateOne({ _id: l._id }, { $set: { startTime: l.createdAt } }).catch(() => { });
+                        }
+                        if (seenPieceStageKey.has(dedupKey)) {
+                            const existingEntry = pieceLogMap.get(pk).find((x) => x.stage === normStage);
+                            if (existingEntry) {
+                                if (!existingEntry.endPhotoUrl && (l.endPhotoUrl || l.startPhotoUrl)) {
+                                    existingEntry.endPhotoUrl = l.endPhotoUrl || l.startPhotoUrl;
+                                    existingEntry.startPhotoUrl = l.startPhotoUrl || l.endPhotoUrl;
+                                }
+                                if (!existingEntry.machineId && l.machineId) {
+                                    existingEntry.machineId = l.machineId.toString();
+                                }
+                            }
+                            duplicatePieceLogIds.push(l._id);
+                            return;
+                        }
+                        seenPieceStageKey.add(dedupKey);
+                        pieceLogMap.get(pk).push({
+                            id: l._id.toString(),
+                            stage: normStage,
+                            status: l.status,
+                            machineId: l.machineId?.toString() || null,
+                            driverName: l.driverName || null,
+                            startPhotoUrl: l.startPhotoUrl || null,
+                            endPhotoUrl: l.endPhotoUrl || null,
+                            remarks: l.remarks || null,
+                            startTime: effectiveStartTime,
+                            endTime: effectiveEndTime,
+                            createdAt: l.createdAt
+                        });
+                    });
+                    if (duplicatePieceLogIds.length > 0) {
+                        db.collection('PieceLog').deleteMany({ _id: { $in: duplicatePieceLogIds } }).catch(() => { });
                     }
-                    seenPieceStageKey.add(dedupKey);
-                    pieceLogMap.get(pk).push({
-                        id: l._id.toString(),
-                        stage: normStage,
-                        status: l.status,
-                        machineId: l.machineId?.toString() || null,
-                        driverName: l.driverName || null,
-                        startPhotoUrl: l.startPhotoUrl || null,
-                        endPhotoUrl: l.endPhotoUrl || null,
-                        remarks: l.remarks || null,
-                        startTime: effectiveStartTime,
-                        endTime: effectiveEndTime,
-                        createdAt: l.createdAt
+                    const sourceMatIds = rawPieces.map((p) => p.sourceMaterialId).filter(Boolean);
+                    const sourceMatObjIds = sourceMatIds
+                        .filter((id) => mongoose.Types.ObjectId.isValid(id?.toString()))
+                        .map((id) => new mongoose.Types.ObjectId(id.toString()));
+                    const allSourceMatLookup = Array.from(new Set([...sourceMatIds.map((id) => id.toString()), ...sourceMatObjIds]));
+                    const slabInvIds = rawSlabs.map((s) => s.inventoryId).filter(Boolean);
+                    const rawProjMats = allSourceMatLookup.length > 0
+                        ? await db.collection('ProjectMaterial').find({
+                            $or: [
+                                { _id: { $in: allSourceMatLookup } },
+                                { id: { $in: sourceMatIds.map((id) => id.toString()) } }
+                            ]
+                        }).toArray()
+                        : [];
+                    const invIds = Array.from(new Set([
+                        ...rawProjMats.map((pm) => pm.inventoryId).filter(Boolean),
+                        ...slabInvIds
+                    ]));
+                    const invObjIds = invIds
+                        .filter((id) => mongoose.Types.ObjectId.isValid(id?.toString()))
+                        .map((id) => new mongoose.Types.ObjectId(id.toString()));
+                    const allInvLookup = Array.from(new Set([...invIds.map((id) => id.toString()), ...invObjIds]));
+                    const rawInvs = allInvLookup.length > 0
+                        ? await db.collection('Inventory').find({
+                            $or: [
+                                { _id: { $in: allInvLookup } },
+                                { id: { $in: invIds.map((id) => id.toString()) } }
+                            ]
+                        }).toArray()
+                        : [];
+                    const invMap = new Map();
+                    rawInvs.forEach((inv) => {
+                        invMap.set(inv._id.toString(), {
+                            id: inv._id.toString(),
+                            itemName: inv.itemName,
+                            blockNumber: inv.blockNumber,
+                            length: inv.length,
+                            width: inv.width,
+                            thickness: inv.thickness,
+                            unit: inv.unit,
+                            jobWorkType: inv.jobWorkType,
+                            supplier: inv.supplier
+                        });
                     });
-                });
-                if (duplicatePieceLogIds.length > 0) {
-                    db.collection('PieceLog').deleteMany({ _id: { $in: duplicatePieceLogIds } }).catch(() => { });
-                }
-                const sourceMatIds = rawPieces.map((p) => p.sourceMaterialId).filter(Boolean);
-                const sourceMatObjIds = sourceMatIds
-                    .filter((id) => mongoose.Types.ObjectId.isValid(id?.toString()))
-                    .map((id) => new mongoose.Types.ObjectId(id.toString()));
-                const allSourceMatLookup = Array.from(new Set([...sourceMatIds.map((id) => id.toString()), ...sourceMatObjIds]));
-                const slabInvIds = rawSlabs.map((s) => s.inventoryId).filter(Boolean);
-                const rawProjMats = allSourceMatLookup.length > 0
-                    ? await db.collection('ProjectMaterial').find({
-                        $or: [
-                            { _id: { $in: allSourceMatLookup } },
-                            { id: { $in: sourceMatIds.map((id) => id.toString()) } }
-                        ]
-                    }).toArray()
-                    : [];
-                const invIds = Array.from(new Set([
-                    ...rawProjMats.map((pm) => pm.inventoryId).filter(Boolean),
-                    ...slabInvIds
-                ]));
-                const invObjIds = invIds
-                    .filter((id) => mongoose.Types.ObjectId.isValid(id?.toString()))
-                    .map((id) => new mongoose.Types.ObjectId(id.toString()));
-                const allInvLookup = Array.from(new Set([...invIds.map((id) => id.toString()), ...invObjIds]));
-                const rawInvs = allInvLookup.length > 0
-                    ? await db.collection('Inventory').find({
-                        $or: [
-                            { _id: { $in: allInvLookup } },
-                            { id: { $in: invIds.map((id) => id.toString()) } }
-                        ]
-                    }).toArray()
-                    : [];
-                const invMap = new Map();
-                rawInvs.forEach((inv) => {
-                    invMap.set(inv._id.toString(), {
-                        id: inv._id.toString(),
-                        itemName: inv.itemName,
-                        blockNumber: inv.blockNumber,
-                        length: inv.length,
-                        width: inv.width,
-                        thickness: inv.thickness,
-                        unit: inv.unit,
-                        jobWorkType: inv.jobWorkType,
-                        supplier: inv.supplier
+                    const projMatMap = new Map();
+                    rawProjMats.forEach((pm) => {
+                        const invKey = pm.inventoryId?.toString();
+                        projMatMap.set(pm._id.toString(), {
+                            id: pm._id.toString(),
+                            projectId: pm.projectId?.toString(),
+                            inventoryId: invKey,
+                            quantity: pm.quantity,
+                            usedQuantity: pm.usedQuantity,
+                            inventory: invMap.get(invKey) || null
+                        });
                     });
-                });
-                const projMatMap = new Map();
-                rawProjMats.forEach((pm) => {
-                    const invKey = pm.inventoryId?.toString();
-                    projMatMap.set(pm._id.toString(), {
-                        id: pm._id.toString(),
-                        projectId: pm.projectId?.toString(),
-                        inventoryId: invKey,
-                        quantity: pm.quantity,
-                        usedQuantity: pm.usedQuantity,
-                        inventory: invMap.get(invKey) || null
+                    const slabSizeMap = new Map();
+                    rawSlabs.forEach((s) => {
+                        slabSizeMap.set(s._id.toString(), s.size || '');
                     });
-                });
-                const slabSizeMap = new Map();
-                rawSlabs.forEach((s) => {
-                    slabSizeMap.set(s._id.toString(), s.size || '');
-                });
-                const pieceMap = new Map();
-                rawPieces.forEach((p) => {
-                    const smId = p.sourceMaterialId?.toString();
-                    const pLogs = pieceLogMap.get(p._id.toString()) || [];
-                    const parentSlabSize = slabSizeMap.get(p.slabId?.toString()) || '';
-                    const parentSlabArea = (0, projectSync_1.parsePieceAreaSqFt)(parentSlabSize);
-                    let effectivePieceSize = p.size;
-                    if (parentSlabArea > 0 && effectivePieceSize) {
-                        const pArea = (0, projectSync_1.parsePieceAreaSqFt)(effectivePieceSize);
-                        if (pArea > parentSlabArea + 0.05) {
-                            // Auto-heal piece whose unit was accidentally set to Feet inside an Inch/MM slab (e.g. 300 Sq.Ft inside 4.17 Sq.Ft slab)
-                            const lMatch = String(effectivePieceSize).match(/(\d+(?:\.\d+)?)\s*L/i);
-                            const wMatch = String(effectivePieceSize).match(/(\d+(?:\.\d+)?)\s*W/i);
-                            const tMatch = String(effectivePieceSize).match(/\|\s*(\d+(?:\.\d+)?)\s*MM/i);
-                            if (lMatch && wMatch) {
-                                const lNum = parseFloat(lMatch[1] || '0');
-                                const wNum = parseFloat(wMatch[1] || '0');
-                                const parentDimsLower = (parentSlabSize.split('|')[0]?.split('(')[0] || '').toLowerCase();
-                                const isParentInch = parentDimsLower.includes('inch') || parentDimsLower.includes('"');
-                                const isParentFt = !isParentInch && (parentDimsLower.includes('feet') || /\bft\b/.test(parentDimsLower) || parentDimsLower.includes("'") || parentDimsLower.includes('sq_ft') || parentDimsLower.includes('sqft'));
-                                const isParentMM = !isParentInch && !isParentFt && /\bmm\b/.test(parentDimsLower);
-                                const repairedUnit = isParentMM ? 'MM' : (isParentFt ? 'Feet' : 'Inch');
-                                const repairedArea = isParentMM ? ((lNum * wNum) / 92903.04) : (isParentFt ? (lNum * wNum) : ((lNum * wNum) / 144));
-                                if (repairedArea <= parentSlabArea + 0.05) {
-                                    effectivePieceSize = `${lNum}L x ${wNum}W ${repairedUnit}${tMatch ? ` | ${tMatch[1]}MM` : ''} (${repairedArea.toFixed(2)} Sq.Ft)`;
-                                    db.collection('Piece').updateOne({ _id: p._id }, { $set: { size: effectivePieceSize } }).catch(() => { });
+                    const pieceMap = new Map();
+                    const seenSlabPieceSig = new Map();
+                    rawPieces.forEach((p) => {
+                        const smId = p.sourceMaterialId?.toString();
+                        const pLogs = pieceLogMap.get(p._id.toString()) || [];
+                        const parentSlabSize = slabSizeMap.get(p.slabId?.toString()) || '';
+                        const parentSlabArea = (0, projectSync_1.parsePieceAreaSqFt)(parentSlabSize);
+                        let effectivePieceSize = p.size;
+                        if (parentSlabArea > 0 && effectivePieceSize) {
+                            const pArea = (0, projectSync_1.parsePieceAreaSqFt)(effectivePieceSize);
+                            if (pArea > parentSlabArea + 0.05) {
+                                const lMatch = String(effectivePieceSize).match(/(\d+(?:\.\d+)?)\s*L/i);
+                                const wMatch = String(effectivePieceSize).match(/(\d+(?:\.\d+)?)\s*W/i);
+                                const tMatch = String(effectivePieceSize).match(/\|\s*(\d+(?:\.\d+)?)\s*MM/i);
+                                if (lMatch && wMatch) {
+                                    const lNum = parseFloat(lMatch[1] || '0');
+                                    const wNum = parseFloat(wMatch[1] || '0');
+                                    const parentDimsLower = (parentSlabSize.split('|')[0]?.split('(')[0] || '').toLowerCase();
+                                    const isParentInch = parentDimsLower.includes('inch') || parentDimsLower.includes('"');
+                                    const isParentFt = !isParentInch && (parentDimsLower.includes('feet') || /\bft\b/.test(parentDimsLower) || parentDimsLower.includes("'") || parentDimsLower.includes('sq_ft') || parentDimsLower.includes('sqft'));
+                                    const isParentMM = !isParentInch && !isParentFt && /\bmm\b/.test(parentDimsLower);
+                                    const repairedUnit = isParentMM ? 'MM' : (isParentFt ? 'Feet' : 'Inch');
+                                    const repairedArea = isParentMM ? ((lNum * wNum) / 92903.04) : (isParentFt ? (lNum * wNum) : ((lNum * wNum) / 144));
+                                    if (repairedArea <= parentSlabArea + 0.05) {
+                                        effectivePieceSize = `${lNum}L x ${wNum}W ${repairedUnit}${tMatch ? ` | ${tMatch[1]}MM` : ''} (${repairedArea.toFixed(2)} Sq.Ft)`;
+                                        db.collection('Piece').updateOne({ _id: p._id }, { $set: { size: effectivePieceSize } }).catch(() => { });
+                                    }
                                 }
                             }
                         }
-                    }
-                    let pieceStage = p.stage || 'Production';
-                    let pieceStatus = p.status || 'pending';
-                    // Auto-reconcile orphan Packing/Dispatch pieces if their log was deleted
-                    const normStage = (pieceStage || '').replace(' Work', '').trim();
-                    if (normStage === 'Packing' || normStage === 'Dispatch') {
-                        const hasApprovedLog = pLogs.some((l) => {
-                            const lStage = (l.stage || '').replace(' Work', '').trim();
-                            return (lStage === normStage || lStage.startsWith(normStage)) && (l.status === 'approved' || l.status === 'completed');
-                        });
-                        if (!hasApprovedLog) {
-                            pieceStatus = 'pending';
-                            const hasPolishingLog = pLogs.some((l) => (l.stage || '').startsWith('Polishing'));
-                            pieceStage = hasPolishingLog ? 'Polishing' : 'Production';
-                            db.collection('Piece').updateOne({ _id: p._id }, { $set: { status: 'pending', stage: pieceStage } }).catch(() => { });
-                        }
-                    }
-                    const pObj = {
-                        id: p._id.toString(),
-                        pieceNumber: p.pieceNumber,
-                        productName: p.productName,
-                        size: effectivePieceSize,
-                        stage: pieceStage,
-                        status: pieceStatus,
-                        sourceMaterialId: smId || null,
-                        vendorName: p.vendorName || null,
-                        sourceMaterial: smId ? (projMatMap.get(smId) || null) : null,
-                        logs: pLogs
-                    };
-                    const sKey = p.slabId?.toString();
-                    if (!pieceMap.has(sKey))
-                        pieceMap.set(sKey, []);
-                    pieceMap.get(sKey).push(pObj);
-                });
-                // Changes 1 & 2: Auto-create 1 inside piece for any single slab that has 0 pieces (unless user cleared it to break into custom pieces)
-                for (const s of rawSlabs) {
-                    const sKey = s._id.toString();
-                    const existingPieces = pieceMap.get(sKey) || [];
-                    if (existingPieces.length === 0 && !s.skipAutoDefaultPiece) {
-                        const isSlabCompleted = s.status === 'completed' || s.status === 'approved';
-                        const newPieceId = new mongoose.Types.ObjectId();
-                        const pieceName = `${s.name || 'Slab'}.1`;
-                        const nowDate = new Date();
-                        const newPieceDoc = {
-                            _id: newPieceId,
-                            slabId: s._id,
-                            pieceNumber: 1,
-                            productName: pieceName,
-                            size: s.size || '',
-                            stage: 'Production',
-                            status: isSlabCompleted ? 'completed' : 'pending',
-                            createdAt: s.createdAt || nowDate,
-                            updatedAt: nowDate
-                        };
-                        await db.collection('Piece').insertOne(newPieceDoc).catch(() => { });
-                        const autoLogs = [];
-                        if (isSlabCompleted) {
-                            const reqStages = Array.isArray(s.requiredStages) && s.requiredStages.length > 0
-                                ? s.requiredStages.filter((st) => st !== 'Polishing' && st !== 'Packing' && st !== 'Dispatch')
-                                : ['Production'];
-                            const stagesToLog = reqStages.length > 0 ? reqStages : ['Production'];
-                            for (const stg of stagesToLog) {
-                                const normStg = stg.startsWith('Polishing') ? 'Polishing' : stg;
-                                const newLogId = new mongoose.Types.ObjectId();
-                                const logDoc = {
-                                    _id: newLogId,
-                                    pieceId: newPieceId,
-                                    stage: normStg,
-                                    status: 'approved',
-                                    remarks: 'Auto-synced from Single Slab Approval',
-                                    endTime: nowDate,
-                                    createdAt: nowDate,
-                                    updatedAt: nowDate
-                                };
-                                await db.collection('PieceLog').insertOne(logDoc).catch(() => { });
-                                autoLogs.push({
-                                    id: newLogId.toString(),
-                                    stage: normStg,
-                                    status: 'approved',
-                                    remarks: 'Auto-synced from Single Slab Approval',
-                                    createdAt: nowDate
-                                });
+                        let pieceStage = p.stage || 'Production';
+                        let pieceStatus = p.status || 'pending';
+                        const normStage = (pieceStage || '').replace(' Work', '').trim();
+                        if (normStage === 'Packing' || normStage === 'Dispatch') {
+                            const hasApprovedLog = pLogs.some((l) => {
+                                const lStage = (l.stage || '').replace(' Work', '').trim();
+                                return (lStage === normStage || lStage.startsWith(normStage)) && (l.status === 'approved' || l.status === 'completed');
+                            });
+                            if (!hasApprovedLog) {
+                                pieceStatus = 'pending';
+                                const hasPolishingLog = pLogs.some((l) => (l.stage || '').startsWith('Polishing'));
+                                pieceStage = hasPolishingLog ? 'Polishing' : 'Production';
+                                db.collection('Piece').updateOne({ _id: p._id }, { $set: { status: 'pending', stage: pieceStage } }).catch(() => { });
                             }
                         }
-                        pieceMap.set(sKey, [{
-                                id: newPieceId.toString(),
+                        const pObj = {
+                            id: p._id.toString(),
+                            pieceNumber: p.pieceNumber,
+                            productName: p.productName,
+                            size: effectivePieceSize,
+                            stage: pieceStage,
+                            status: pieceStatus,
+                            sourceMaterialId: smId || null,
+                            vendorName: p.vendorName || null,
+                            sourceMaterial: smId ? (projMatMap.get(smId) || null) : null,
+                            logs: pLogs
+                        };
+                        const sKey = p.slabId?.toString();
+                        if (!pieceMap.has(sKey))
+                            pieceMap.set(sKey, []);
+                        const sigKey = `${sKey}__${p.pieceNumber ?? ''}__${String(p.productName || '').trim().toLowerCase()}__${String(effectivePieceSize || '').trim().toLowerCase()}`;
+                        const existingIdx = seenSlabPieceSig.get(sigKey);
+                        if (existingIdx !== undefined) {
+                            const existingArr = pieceMap.get(sKey);
+                            const prevObj = existingArr[existingIdx];
+                            const currBetter = (pLogs.length > (prevObj?.logs?.length || 0)) || (pieceStatus === 'completed' && prevObj?.status !== 'completed');
+                            if (currBetter) {
+                                existingArr[existingIdx] = pObj;
+                            }
+                            return;
+                        }
+                        const arr = pieceMap.get(sKey);
+                        seenSlabPieceSig.set(sigKey, arr.length);
+                        arr.push(pObj);
+                    });
+                    // Batch-create 1 inside piece for any single slab with 0 pieces (fast atomic insertMany instead of sequential loop)
+                    const missingPieceDocs = [];
+                    const missingLogDocs = [];
+                    const nowDate = new Date();
+                    for (const s of rawSlabs) {
+                        const sKey = s._id.toString();
+                        const existingPieces = pieceMap.get(sKey) || [];
+                        if (existingPieces.length === 0 && !s.skipAutoDefaultPiece) {
+                            const isSlabCompleted = s.status === 'completed' || s.status === 'approved';
+                            const newPieceId = new mongoose.Types.ObjectId();
+                            const pieceName = `${s.name || 'Slab'}.1`;
+                            missingPieceDocs.push({
+                                _id: newPieceId,
+                                slabId: s._id,
                                 pieceNumber: 1,
                                 productName: pieceName,
                                 size: s.size || '',
                                 stage: 'Production',
                                 status: isSlabCompleted ? 'completed' : 'pending',
-                                sourceMaterialId: null,
-                                vendorName: null,
-                                sourceMaterial: null,
-                                logs: autoLogs
-                            }]);
-                    }
-                }
-                slabs = rawSlabs.map((s) => {
-                    const slabInvKey = s.inventoryId?.toString();
-                    const slabPieces = pieceMap.get(s._id.toString()) || [];
-                    const slabIsFeet = /\bfeet\b/i.test((s.size || '').split('|')[0] || '');
-                    if (slabIsFeet && Array.isArray(slabPieces)) {
-                        slabPieces.forEach((p) => {
-                            if (p.size && /\binch\b/i.test(p.size) && !/\(\s*[\d.]+\s*Sq\.?Ft\s*\)/i.test(p.size)) {
-                                const lM = p.size.match(/([\d.]+)\s*L/i);
-                                const wM = p.size.match(/([\d.]+)\s*W/i);
-                                const lVal = lM && lM[1] ? parseFloat(lM[1]) : 0;
-                                const wVal = wM && wM[1] ? parseFloat(wM[1]) : 0;
-                                const areaStr = (lVal > 0 && wVal > 0) ? ` (${(lVal * wVal).toFixed(2)} Sq.Ft)` : '';
-                                p.size = p.size.replace(/\binch\b/i, 'Feet') + areaStr;
-                                index_1.prisma.piece.update({ where: { id: p.id }, data: { size: p.size } }).catch(() => { });
+                                createdAt: s.createdAt || nowDate,
+                                updatedAt: nowDate
+                            });
+                            const autoLogs = [];
+                            if (isSlabCompleted) {
+                                const reqStages = Array.isArray(s.requiredStages) && s.requiredStages.length > 0
+                                    ? s.requiredStages.filter((st) => st !== 'Polishing' && st !== 'Packing' && st !== 'Dispatch')
+                                    : ['Production'];
+                                const stagesToLog = reqStages.length > 0 ? reqStages : ['Production'];
+                                for (const stg of stagesToLog) {
+                                    const normStg = stg.startsWith('Polishing') ? 'Polishing' : stg;
+                                    const newLogId = new mongoose.Types.ObjectId();
+                                    missingLogDocs.push({
+                                        _id: newLogId,
+                                        pieceId: newPieceId,
+                                        stage: normStg,
+                                        status: 'approved',
+                                        remarks: 'Auto-synced from Single Slab Approval',
+                                        endTime: nowDate,
+                                        createdAt: nowDate,
+                                        updatedAt: nowDate
+                                    });
+                                    autoLogs.push({
+                                        id: newLogId.toString(),
+                                        stage: normStg,
+                                        status: 'approved',
+                                        remarks: 'Auto-synced from Single Slab Approval',
+                                        createdAt: nowDate
+                                    });
+                                }
                             }
-                        });
-                    }
-                    // Auto-heal slab whose size is missing unit ONLY when no explicit Inch/Feet unit is present
-                    const rawSlabDims = ((s.size || '').split('|')[0]?.split('(')[0] || '').toLowerCase();
-                    const hasExplicitNonMMUnit = rawSlabDims.includes('inch') ||
-                        rawSlabDims.includes('"') ||
-                        rawSlabDims.includes('feet') ||
-                        /\bft\b/.test(rawSlabDims) ||
-                        rawSlabDims.includes("'") ||
-                        rawSlabDims.includes('sq');
-                    const hasExplicitMMUnit = /\bmm\b/.test(rawSlabDims);
-                    const lMatch = (s.size || '').match(/([\d.]+)\s*L/i);
-                    const wMatch = (s.size || '').match(/([\d.]+)\s*W/i);
-                    const tMatch = (s.size || '').match(/\|\s*([\d.]+)\s*MM/i) || (s.size || '').match(/([\d.]+)\s*MM/i);
-                    if (!hasExplicitNonMMUnit && lMatch && wMatch) {
-                        const lVal = parseFloat(lMatch[1] || '0');
-                        const wVal = parseFloat(wMatch[1] || '0');
-                        const tVal = tMatch ? tMatch[1] : '18';
-                        if ((hasExplicitMMUnit || lVal > 150 || wVal > 150) && !s.size?.includes('Sq.Ft')) {
-                            const mmSqFt = ((lVal * wVal) / 92903.04).toFixed(2);
-                            const properSize = `${lVal}L x ${wVal}W MM | ${tVal}MM (${mmSqFt} Sq.Ft)`;
-                            if (s.size !== properSize) {
-                                s.size = properSize;
-                                db.collection('Slab').updateOne({ _id: s._id }, { $set: { size: properSize } }).catch(() => { });
-                            }
+                            pieceMap.set(sKey, [{
+                                    id: newPieceId.toString(),
+                                    pieceNumber: 1,
+                                    productName: pieceName,
+                                    size: s.size || '',
+                                    stage: 'Production',
+                                    status: isSlabCompleted ? 'completed' : 'pending',
+                                    sourceMaterialId: null,
+                                    vendorName: null,
+                                    sourceMaterial: null,
+                                    logs: autoLogs
+                                }]);
                         }
                     }
-                    const rawReqStages = Array.isArray(s.requiredStages) && s.requiredStages.length > 0
-                        ? s.requiredStages.filter((st) => st !== 'Polishing')
-                        : ['Production'];
-                    const cleanReqStages = rawReqStages.length > 0 ? rawReqStages : ['Production'];
-                    return {
-                        id: s._id.toString(),
-                        projectId: s.projectId?.toString() || s.projectId,
-                        inventoryId: slabInvKey || null,
-                        inventory: slabInvKey ? (invMap.get(slabInvKey) || null) : null,
-                        name: s.name,
-                        size: s.size,
-                        cost: s.cost,
-                        status: s.status,
-                        requiredStages: cleanReqStages,
-                        createdAt: s.createdAt,
-                        pieces: slabPieces
-                    };
-                });
-                // Disambiguate slabs with duplicate names instead of dropping them
-                const seenNames = new Map();
-                slabs.forEach((s) => {
-                    const norm = (s.name || '').trim().toLowerCase();
-                    const count = seenNames.get(norm) || 0;
-                    seenNames.set(norm, count + 1);
-                    if (count > 0) {
-                        s.name = `${s.name} (${count + 1})`;
+                    if (missingPieceDocs.length > 0) {
+                        await db.collection('Piece').insertMany(missingPieceDocs, { ordered: false }).catch(() => { });
                     }
-                });
-                fastCache_1.fastCache.set(cacheKey, slabs, 30);
-                return res.json(slabs);
+                    if (missingLogDocs.length > 0) {
+                        await db.collection('PieceLog').insertMany(missingLogDocs, { ordered: false }).catch(() => { });
+                    }
+                    slabs = rawSlabs.map((s) => {
+                        const slabInvKey = s.inventoryId?.toString();
+                        const slabPieces = pieceMap.get(s._id.toString()) || [];
+                        const slabIsFeet = /\bfeet\b/i.test((s.size || '').split('|')[0] || '');
+                        if (slabIsFeet && Array.isArray(slabPieces)) {
+                            slabPieces.forEach((p) => {
+                                if (p.size && /\binch\b/i.test(p.size) && !/\(\s*[\d.]+\s*Sq\.?Ft\s*\)/i.test(p.size)) {
+                                    const lM = p.size.match(/([\d.]+)\s*L/i);
+                                    const wM = p.size.match(/([\d.]+)\s*W/i);
+                                    const lVal = lM && lM[1] ? parseFloat(lM[1]) : 0;
+                                    const wVal = wM && wM[1] ? parseFloat(wM[1]) : 0;
+                                    const areaStr = (lVal > 0 && wVal > 0) ? ` (${(lVal * wVal).toFixed(2)} Sq.Ft)` : '';
+                                    p.size = p.size.replace(/\binch\b/i, 'Feet') + areaStr;
+                                    index_1.prisma.piece.update({ where: { id: p.id }, data: { size: p.size } }).catch(() => { });
+                                }
+                            });
+                        }
+                        const rawSlabDims = ((s.size || '').split('|')[0]?.split('(')[0] || '').toLowerCase();
+                        const hasExplicitNonMMUnit = rawSlabDims.includes('inch') ||
+                            rawSlabDims.includes('"') ||
+                            rawSlabDims.includes('feet') ||
+                            /\bft\b/.test(rawSlabDims) ||
+                            rawSlabDims.includes("'") ||
+                            rawSlabDims.includes('sq');
+                        const hasExplicitMMUnit = /\bmm\b/.test(rawSlabDims);
+                        const lMatch = (s.size || '').match(/([\d.]+)\s*L/i);
+                        const wMatch = (s.size || '').match(/([\d.]+)\s*W/i);
+                        const tMatch = (s.size || '').match(/\|\s*([\d.]+)\s*MM/i) || (s.size || '').match(/([\d.]+)\s*MM/i);
+                        if (!hasExplicitNonMMUnit && lMatch && wMatch) {
+                            const lVal = parseFloat(lMatch[1] || '0');
+                            const wVal = parseFloat(wMatch[1] || '0');
+                            const tVal = tMatch ? tMatch[1] : '18';
+                            if ((hasExplicitMMUnit || lVal > 150 || wVal > 150) && !s.size?.includes('Sq.Ft')) {
+                                const mmSqFt = ((lVal * wVal) / 92903.04).toFixed(2);
+                                const properSize = `${lVal}L x ${wVal}W MM | ${tVal}MM (${mmSqFt} Sq.Ft)`;
+                                if (s.size !== properSize) {
+                                    s.size = properSize;
+                                    db.collection('Slab').updateOne({ _id: s._id }, { $set: { size: properSize } }).catch(() => { });
+                                }
+                            }
+                        }
+                        const rawReqStages = Array.isArray(s.requiredStages) && s.requiredStages.length > 0
+                            ? s.requiredStages.filter((st) => st !== 'Polishing')
+                            : ['Production'];
+                        const cleanReqStages = rawReqStages.length > 0 ? rawReqStages : ['Production'];
+                        return {
+                            id: s._id.toString(),
+                            projectId: s.projectId?.toString() || s.projectId,
+                            inventoryId: slabInvKey || null,
+                            inventory: slabInvKey ? (invMap.get(slabInvKey) || null) : null,
+                            name: s.name,
+                            size: s.size,
+                            cost: s.cost,
+                            status: s.status,
+                            requiredStages: cleanReqStages,
+                            createdAt: s.createdAt,
+                            pieces: slabPieces
+                        };
+                    });
+                    const seenNames = new Map();
+                    slabs.forEach((s) => {
+                        const norm = (s.name || '').trim().toLowerCase();
+                        const count = seenNames.get(norm) || 0;
+                        seenNames.set(norm, count + 1);
+                        if (count > 0) {
+                            s.name = `${s.name} (${count + 1})`;
+                        }
+                    });
+                    fastCache_1.fastCache.set(cacheKey, slabs, 30);
+                    return slabs;
+                }
+                catch (err) {
+                    console.warn('Mongoose slab query failed, falling back to Prisma:', err);
+                }
             }
-            catch (err) {
-                console.warn('Mongoose slab query failed, falling back to Prisma:', err);
-            }
-        }
-        const prismaSlabs = await index_1.prisma.slab.findMany({
-            where: { projectId: String(projectId) },
-            orderBy: { createdAt: 'asc' },
-            include: {
-                inventory: true,
-                pieces: {
-                    include: {
-                        sourceMaterial: {
-                            include: {
-                                inventory: true
+            const prismaSlabs = await index_1.prisma.slab.findMany({
+                where: { projectId: projectIdStr },
+                orderBy: { createdAt: 'asc' },
+                include: {
+                    inventory: true,
+                    pieces: {
+                        include: {
+                            sourceMaterial: {
+                                include: {
+                                    inventory: true
+                                }
+                            },
+                            logs: {
+                                select: {
+                                    id: true,
+                                    stage: true,
+                                    status: true,
+                                    machineId: true,
+                                    driverName: true,
+                                    startPhotoUrl: true,
+                                    endPhotoUrl: true,
+                                    remarks: true,
+                                    createdAt: true
+                                }
                             }
                         },
-                        logs: {
-                            select: {
-                                id: true,
-                                stage: true,
-                                status: true,
-                                machineId: true,
-                                driverName: true,
-                                startPhotoUrl: true,
-                                endPhotoUrl: true,
-                                remarks: true,
-                                createdAt: true
+                        orderBy: { pieceNumber: 'asc' }
+                    }
+                }
+            });
+            const seenPrismaNames = new Map();
+            prismaSlabs.forEach((s) => {
+                const norm = (s.name || '').trim().toLowerCase();
+                const count = seenPrismaNames.get(norm) || 0;
+                seenPrismaNames.set(norm, count + 1);
+                if (count > 0) {
+                    s.name = `${s.name} (${count + 1})`;
+                }
+            });
+            const uniquePrismaSlabs = prismaSlabs;
+            uniquePrismaSlabs.forEach((s) => {
+                const slabIsFeet = /\bfeet\b/i.test((s.size || '').split('|')[0] || '');
+                if (Array.isArray(s.pieces)) {
+                    s.pieces.forEach((p) => {
+                        if (slabIsFeet && p.size && /\binch\b/i.test(p.size) && !/\(\s*[\d.]+\s*Sq\.?Ft\s*\)/i.test(p.size)) {
+                            const lM = p.size.match(/([\d.]+)\s*L/i);
+                            const wM = p.size.match(/([\d.]+)\s*W/i);
+                            const lVal = lM && lM[1] ? parseFloat(lM[1]) : 0;
+                            const wVal = wM && wM[1] ? parseFloat(wM[1]) : 0;
+                            const areaStr = (lVal > 0 && wVal > 0) ? ` (${(lVal * wVal).toFixed(2)} Sq.Ft)` : '';
+                            p.size = p.size.replace(/\binch\b/i, 'Feet') + areaStr;
+                            index_1.prisma.piece.update({ where: { id: p.id }, data: { size: p.size } }).catch(() => { });
+                        }
+                        const normStage = (p.stage || '').replace(' Work', '').trim();
+                        if (normStage === 'Packing' || normStage === 'Dispatch') {
+                            const hasApprovedLog = Array.isArray(p.logs) && p.logs.some((l) => {
+                                const lStage = (l.stage || '').replace(' Work', '').trim();
+                                return (lStage === normStage || lStage.startsWith(normStage)) && (l.status === 'approved' || l.status === 'completed');
+                            });
+                            if (!hasApprovedLog) {
+                                p.status = 'pending';
+                                const hasPolishingLog = Array.isArray(p.logs) && p.logs.some((l) => (l.stage || '').startsWith('Polishing'));
+                                p.stage = hasPolishingLog ? 'Polishing' : 'Production';
+                                index_1.prisma.piece.update({ where: { id: p.id }, data: { status: 'pending', stage: p.stage } }).catch(() => { });
                             }
                         }
-                    },
-                    orderBy: { pieceNumber: 'asc' }
+                    });
                 }
+            });
+            fastCache_1.fastCache.set(cacheKey, uniquePrismaSlabs, 60);
+            return uniquePrismaSlabs;
+        })();
+        inFlightSlabLoads.set(projectIdStr, loadPromise);
+        try {
+            const result = await loadPromise;
+            res.json(result);
+        }
+        finally {
+            if (inFlightSlabLoads.get(projectIdStr) === loadPromise) {
+                inFlightSlabLoads.delete(projectIdStr);
             }
-        });
-        const seenPrismaNames = new Map();
-        prismaSlabs.forEach((s) => {
-            const norm = (s.name || '').trim().toLowerCase();
-            const count = seenPrismaNames.get(norm) || 0;
-            seenPrismaNames.set(norm, count + 1);
-            if (count > 0) {
-                s.name = `${s.name} (${count + 1})`;
-            }
-        });
-        const uniquePrismaSlabs = prismaSlabs;
-        uniquePrismaSlabs.forEach((s) => {
-            const slabIsFeet = /\bfeet\b/i.test((s.size || '').split('|')[0] || '');
-            if (Array.isArray(s.pieces)) {
-                s.pieces.forEach((p) => {
-                    if (slabIsFeet && p.size && /\binch\b/i.test(p.size) && !/\(\s*[\d.]+\s*Sq\.?Ft\s*\)/i.test(p.size)) {
-                        const lM = p.size.match(/([\d.]+)\s*L/i);
-                        const wM = p.size.match(/([\d.]+)\s*W/i);
-                        const lVal = lM && lM[1] ? parseFloat(lM[1]) : 0;
-                        const wVal = wM && wM[1] ? parseFloat(wM[1]) : 0;
-                        const areaStr = (lVal > 0 && wVal > 0) ? ` (${(lVal * wVal).toFixed(2)} Sq.Ft)` : '';
-                        p.size = p.size.replace(/\binch\b/i, 'Feet') + areaStr;
-                        index_1.prisma.piece.update({ where: { id: p.id }, data: { size: p.size } }).catch(() => { });
-                    }
-                    const normStage = (p.stage || '').replace(' Work', '').trim();
-                    if (normStage === 'Packing' || normStage === 'Dispatch') {
-                        const hasApprovedLog = Array.isArray(p.logs) && p.logs.some((l) => {
-                            const lStage = (l.stage || '').replace(' Work', '').trim();
-                            return (lStage === normStage || lStage.startsWith(normStage)) && (l.status === 'approved' || l.status === 'completed');
-                        });
-                        if (!hasApprovedLog) {
-                            p.status = 'pending';
-                            const hasPolishingLog = Array.isArray(p.logs) && p.logs.some((l) => (l.stage || '').startsWith('Polishing'));
-                            p.stage = hasPolishingLog ? 'Polishing' : 'Production';
-                            index_1.prisma.piece.update({ where: { id: p.id }, data: { status: 'pending', stage: p.stage } }).catch(() => { });
-                        }
-                    }
-                });
-            }
-        });
-        fastCache_1.fastCache.set(cacheKey, uniquePrismaSlabs, 60);
-        res.json(uniquePrismaSlabs);
+        }
     }
     catch (error) {
         console.error('Error fetching slabs for project:', error);

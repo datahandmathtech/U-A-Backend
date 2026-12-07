@@ -1590,7 +1590,9 @@ router.post('/manual-approve-pieces', authMiddleware_1.authenticate, async (req,
         // Invalidate caches
         fastCache_1.fastCache.invalidate('slabs_project_');
         fastCache_1.fastCache.invalidate('all_projects');
+        fastCache_1.fastCache.invalidate('dashboard_summary');
         fastCache_1.fastCache.invalidate('project_hierarchy_v2');
+        fastCache_1.fastCache.invalidate('project_hierarchy_v3');
         fastCache_1.fastCache.invalidate('vendors_stats');
         fastCache_1.fastCache.invalidate('vendor_ledger_');
         res.json({

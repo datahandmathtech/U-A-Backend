@@ -1637,7 +1637,9 @@ router.post('/manual-approve-pieces', authenticate, async (req: any, res: any) =
     // Invalidate caches
     fastCache.invalidate('slabs_project_');
     fastCache.invalidate('all_projects');
+    fastCache.invalidate('dashboard_summary');
     fastCache.invalidate('project_hierarchy_v2');
+    fastCache.invalidate('project_hierarchy_v3');
     fastCache.invalidate('vendors_stats');
     fastCache.invalidate('vendor_ledger_');
 
