@@ -257,6 +257,19 @@ const staticOptions = {
         }
     }
 };
+// Serve dynamic Push Service Worker with strict no-cache so Hostinger CDN never caches stale SW updates
+app.get('/push-sw.js', (_req, res) => {
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('Service-Worker-Allowed', '/');
+    const swPublicPath = path_1.default.join(__dirname, '../public/sw.js');
+    if (fs_1.default.existsSync(swPublicPath)) {
+        return res.sendFile(swPublicPath);
+    }
+    return res.status(404).send('// Service worker not found');
+});
 // Serve static files from public directory
 app.use(express_1.default.static(path_1.default.join(__dirname, '../public'), staticOptions));
 // Catch-all route

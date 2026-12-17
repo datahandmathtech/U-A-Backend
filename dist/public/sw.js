@@ -45,35 +45,44 @@ self.addEventListener('push', (event) => {
     payload = { title: 'Unnati Chat', body: txt || 'New message received' };
   }
 
-  const title = payload.title || 'Unnati Chat';
-  const body = payload.body || 'New team message';
+  const title = String(payload.title || 'Unnati Chat');
+  const body = String(payload.body || 'New team message');
   const rawUnread = Number(payload.unreadCount);
   const hasUnreadCount = !Number.isNaN(rawUnread);
-  const projectId = payload.projectId || '';
-  const slabId = payload.slabId || '';
-  const url = payload.url || '/?openChat=1';
-  const tag = payload.tag || (projectId ? `unnati-chat-${projectId}` : 'unnati-chat');
+  const projectId = String(payload.projectId || '');
+  const slabId = String(payload.slabId || '');
+  const url = String(payload.url || '/?openChat=1');
+  const tag = String(payload.tag || (projectId ? `unnati-chat-${projectId}` : 'unnati-chat'));
 
-  const work = (async () => {
-    if (hasUnreadCount) {
-      await updateWorkerAppBadge(rawUnread);
+  const showOsNotification = async () => {
+    try {
+      await self.registration.showNotification(title, {
+        body,
+        icon: payload.icon || '/pwa-192x192.png',
+        badge: payload.badge || '/pwa-192x192.png',
+        tag,
+        renotify: true,
+        silent: false,
+        requireInteraction: false,
+        timestamp: Number(payload.timestamp) || Date.now(),
+        vibrate: [200, 100, 200],
+        data: {
+          url,
+          projectId,
+          slabId,
+          unreadCount: hasUnreadCount ? rawUnread : 0
+        }
+      });
+    } catch {
+      // Minimal fallback if platform rejects extended options
+      await self.registration.showNotification(title, {
+        body,
+        data: { url, projectId, slabId }
+      });
     }
+  };
 
-    await self.registration.showNotification(title, {
-      body,
-      icon: payload.icon || '/pwa-192x192.png',
-      badge: payload.badge || '/pwa-192x192.png',
-      tag,
-      renotify: true,
-      vibrate: [200, 100, 200],
-      data: {
-        url,
-        projectId,
-        slabId,
-        unreadCount: hasUnreadCount ? rawUnread : 0
-      }
-    });
-
+  const notifyClients = async () => {
     const windowClients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     for (const client of windowClients) {
       client.postMessage({
@@ -81,9 +90,15 @@ self.addEventListener('push', (event) => {
         payload: { projectId, slabId, unreadCount: hasUnreadCount ? rawUnread : undefined, title, body }
       });
     }
-  })();
+  };
 
-  event.waitUntil(work);
+  event.waitUntil(
+    Promise.allSettled([
+      showOsNotification(),
+      hasUnreadCount ? updateWorkerAppBadge(rawUnread) : Promise.resolve(),
+      notifyClients()
+    ])
+  );
 });
 
 self.addEventListener('notificationclick', (event) => {
