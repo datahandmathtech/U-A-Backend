@@ -9,29 +9,9 @@ const index_1 = require("../index");
 const auth_1 = require("../middleware/auth");
 const fastCache_1 = require("../utils/fastCache");
 const dashboardChatHelpers_1 = require("../utils/dashboardChatHelpers");
+const chatRoomQueries_1 = require("../utils/chatRoomQueries");
+const pushService_1 = require("../utils/pushService");
 const router = express_1.default.Router();
-const toIdCandidates = (id) => {
-    const candidates = [String(id)];
-    if (mongoose_1.default.Types.ObjectId.isValid(id)) {
-        candidates.push(new mongoose_1.default.Types.ObjectId(id));
-    }
-    return candidates;
-};
-const normalizeMessage = (m) => ({
-    id: m._id ? m._id.toString() : String(m.id),
-    slabId: m.slabId ? m.slabId.toString() : '',
-    projectId: m.projectId ? m.projectId.toString() : '',
-    senderId: m.senderId ? m.senderId.toString() : null,
-    senderName: m.senderName || 'Staff User',
-    senderRole: m.senderRole || 'employee',
-    message: m.message || '',
-    attachments: Array.isArray(m.attachments) ? m.attachments : [],
-    isReadByAdmin: Boolean(m.isReadByAdmin),
-    readAt: m.readAt || null,
-    readBy: (0, dashboardChatHelpers_1.normalizeReadBy)(m.readBy),
-    createdAt: m.createdAt || new Date(),
-    updatedAt: m.updatedAt || m.createdAt || new Date()
-});
 const resolveViewer = async (req, db) => {
     const userId = String(req.user?.id || req.user?.userId || '');
     const fallbackRole = String(req.user?.role || 'employee');
@@ -74,161 +54,6 @@ const resolveViewer = async (req, db) => {
     }
     return resolved;
 };
-const toProjectRoomMeta = (id, p, firstSlabId) => ({
-    id,
-    projectId: p.projectId || '',
-    name: p.name || 'Work Order',
-    clientName: p.clientName || p.name || 'Client Room',
-    status: p.status || 'production',
-    customerPhoto: p.customerPhoto || '',
-    firstSlabId: firstSlabId || id,
-    createdAt: p.createdAt,
-    updatedAt: p.updatedAt
-});
-/**
- * Loads all Work Orders (excluding CRM enquiries and rooms with chat disabled)
- * and classifies them cleanly into Active Work Orders vs Completed Work Orders.
- */
-const getWorkOrderChatMaps = async (db) => {
-    const activeMap = new Map();
-    const completedMap = new Map();
-    const firstSlabMap = new Map();
-    const closedIds = new Set();
-    const workOrderStatusesArray = Array.from(dashboardChatHelpers_1.WORK_ORDER_CHAT_PROJECT_STATUSES);
-    if (db) {
-        const [rawProjects, rawClosures, rawSlabs, rawPieces, rawLogs] = await Promise.all([
-            db.collection('Project')
-                .find({ status: { $in: workOrderStatusesArray }, hasChatRoom: { $ne: false } }, {
-                projection: {
-                    projectId: 1,
-                    name: 1,
-                    clientName: 1,
-                    status: 1,
-                    customerPhoto: 1,
-                    hasChatRoom: 1,
-                    progressPercentage: 1,
-                    createdAt: 1,
-                    updatedAt: 1
-                }
-            })
-                .sort({ updatedAt: -1 })
-                .toArray(),
-            db.collection('ProjectClosure').find({}, { projection: { projectId: 1, status: 1 } }).toArray(),
-            db.collection('Slab').find({}, { projection: { projectId: 1, status: 1, requiredStages: 1 } }).toArray(),
-            db.collection('Piece').find({}, { projection: { slabId: 1, stage: 1, status: 1, pieceNumber: 1, productName: 1, size: 1 } }).toArray(),
-            db.collection('PieceLog').find({}, { projection: { pieceId: 1, stage: 1, status: 1, approvalStatus: 1 } }).toArray()
-        ]);
-        for (const c of rawClosures) {
-            if (c.projectId && (!c.status || c.status === 'closed')) {
-                closedIds.add(c.projectId.toString());
-            }
-        }
-        const slabsByProject = new Map();
-        for (const s of rawSlabs) {
-            const pId = s.projectId ? s.projectId.toString() : '';
-            if (!pId)
-                continue;
-            if (!firstSlabMap.has(pId)) {
-                firstSlabMap.set(pId, s._id.toString());
-            }
-            if (!slabsByProject.has(pId))
-                slabsByProject.set(pId, []);
-            slabsByProject.get(pId).push(s);
-        }
-        const piecesBySlab = new Map();
-        for (const pc of rawPieces) {
-            const sId = pc.slabId ? pc.slabId.toString() : '';
-            if (!sId)
-                continue;
-            if (!piecesBySlab.has(sId))
-                piecesBySlab.set(sId, []);
-            piecesBySlab.get(sId).push(pc);
-        }
-        const logsByPiece = new Map();
-        for (const lg of rawLogs) {
-            const pcId = lg.pieceId ? lg.pieceId.toString() : '';
-            if (!pcId)
-                continue;
-            if (!logsByPiece.has(pcId))
-                logsByPiece.set(pcId, []);
-            logsByPiece.get(pcId).push(lg);
-        }
-        for (const p of rawProjects) {
-            const pId = p._id.toString();
-            const projSlabs = slabsByProject.get(pId) || [];
-            const classification = (0, dashboardChatHelpers_1.classifyWorkOrderForChat)(p, closedIds, projSlabs, piecesBySlab, logsByPiece);
-            if (classification === 'excluded')
-                continue;
-            const meta = toProjectRoomMeta(pId, p, firstSlabMap.get(pId) || pId);
-            if (classification === 'completed') {
-                completedMap.set(pId, meta);
-            }
-            else {
-                activeMap.set(pId, meta);
-            }
-        }
-        return { activeMap, completedMap };
-    }
-    const projects = await index_1.prisma.project.findMany({
-        where: {
-            status: { in: workOrderStatusesArray }
-        },
-        select: {
-            id: true,
-            projectId: true,
-            name: true,
-            clientName: true,
-            status: true,
-            customerPhoto: true,
-            hasChatRoom: true,
-            progressPercentage: true,
-            createdAt: true,
-            updatedAt: true,
-            projectClosure: { select: { id: true, status: true } },
-            slabs: {
-                select: {
-                    id: true,
-                    status: true,
-                    requiredStages: true,
-                    pieces: {
-                        select: {
-                            id: true,
-                            stage: true,
-                            status: true,
-                            logs: {
-                                select: {
-                                    stage: true,
-                                    status: true
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        orderBy: { updatedAt: 'desc' }
-    });
-    for (const p of projects) {
-        if (p.projectClosure && (!p.projectClosure.status || p.projectClosure.status === 'closed')) {
-            closedIds.add(p.id);
-        }
-        const classification = (0, dashboardChatHelpers_1.classifyWorkOrderForChat)(p, closedIds, p.slabs || []);
-        if (classification === 'excluded')
-            continue;
-        const meta = toProjectRoomMeta(p.id, p, p.slabs?.[0]?.id || p.id);
-        if (classification === 'completed') {
-            completedMap.set(p.id, meta);
-        }
-        else {
-            activeMap.set(p.id, meta);
-        }
-    }
-    return { activeMap, completedMap };
-};
-const getActiveProjectMap = async (db) => {
-    const { activeMap } = await getWorkOrderChatMaps(db);
-    return activeMap;
-};
 const resolveProjectContext = async (slabOrProjectId, providedProjectId, db) => {
     let targetProjectId = providedProjectId ? String(providedProjectId) : '';
     let targetSlabId = String(slabOrProjectId);
@@ -239,7 +64,7 @@ const resolveProjectContext = async (slabOrProjectId, providedProjectId, db) => 
         }
         else if (!targetProjectId) {
             targetProjectId = slabOrProjectId;
-            const firstSlab = await db.collection('Slab').findOne({ projectId: { $in: toIdCandidates(targetProjectId) } }, { projection: { _id: 1 } });
+            const firstSlab = await db.collection('Slab').findOne({ projectId: { $in: (0, chatRoomQueries_1.toIdCandidates)(targetProjectId) } }, { projection: { _id: 1 } });
             if (firstSlab?._id)
                 targetSlabId = firstSlab._id.toString();
         }
@@ -271,7 +96,7 @@ router.get('/rooms/summary', auth_1.authenticate, async (req, res) => {
     try {
         const db = mongoose_1.default.connection?.db;
         const viewer = await resolveViewer(req, db);
-        const { activeMap, completedMap } = await getWorkOrderChatMaps(db);
+        const { activeMap, completedMap } = await (0, chatRoomQueries_1.getWorkOrderChatMaps)(db);
         const activeProjectIds = Array.from(activeMap.keys());
         const completedProjectIds = Array.from(completedMap.keys());
         const allProjectIds = [...activeProjectIds, ...completedProjectIds];
@@ -280,19 +105,19 @@ router.get('/rooms/summary', auth_1.authenticate, async (req, res) => {
         }
         let messages = [];
         if (db) {
-            const candidateIds = allProjectIds.flatMap((id) => toIdCandidates(id));
+            const candidateIds = allProjectIds.flatMap((id) => (0, chatRoomQueries_1.toIdCandidates)(id));
             const rawMsgs = await db.collection('ProductMessage')
                 .find({ projectId: { $in: candidateIds } })
                 .sort({ createdAt: 1 })
                 .toArray();
-            messages = rawMsgs.map(normalizeMessage);
+            messages = rawMsgs.map(chatRoomQueries_1.normalizeMessage);
         }
         else {
             const rawMsgs = await index_1.prisma.productMessage.findMany({
                 where: { projectId: { in: allProjectIds } },
                 orderBy: { createdAt: 'asc' }
             });
-            messages = rawMsgs.map(normalizeMessage);
+            messages = rawMsgs.map(chatRoomQueries_1.normalizeMessage);
         }
         const statsMap = new Map();
         let totalUnread = 0;
@@ -372,26 +197,26 @@ router.get('/unread/admin-alerts', auth_1.authenticate, async (req, res) => {
     try {
         const db = mongoose_1.default.connection?.db;
         const viewer = await resolveViewer(req, db);
-        const activeProjectMap = await getActiveProjectMap(db);
+        const activeProjectMap = await (0, chatRoomQueries_1.getActiveProjectMap)(db);
         const activeProjectIds = Array.from(activeProjectMap.keys());
         if (activeProjectIds.length === 0) {
             return res.json({ totalUnread: 0, alertsCount: 0, alerts: [] });
         }
         let messages = [];
         if (db) {
-            const candidateIds = activeProjectIds.flatMap((id) => toIdCandidates(id));
+            const candidateIds = activeProjectIds.flatMap((id) => (0, chatRoomQueries_1.toIdCandidates)(id));
             const rawMsgs = await db.collection('ProductMessage')
                 .find({ projectId: { $in: candidateIds } })
                 .sort({ createdAt: -1 })
                 .toArray();
-            messages = rawMsgs.map(normalizeMessage);
+            messages = rawMsgs.map(chatRoomQueries_1.normalizeMessage);
         }
         else {
             const rawMsgs = await index_1.prisma.productMessage.findMany({
                 where: { projectId: { in: activeProjectIds } },
                 orderBy: { createdAt: 'desc' }
             });
-            messages = rawMsgs.map(normalizeMessage);
+            messages = rawMsgs.map(chatRoomQueries_1.normalizeMessage);
         }
         const projectAlertMap = new Map();
         let totalUnread = 0;
@@ -450,8 +275,8 @@ router.get('/:slabId', auth_1.authenticate, async (req, res) => {
         const { targetProjectId } = await resolveProjectContext(slabId, undefined, db);
         let messages = [];
         if (db) {
-            const projectCandidates = toIdCandidates(targetProjectId);
-            const slabCandidates = toIdCandidates(slabId);
+            const projectCandidates = (0, chatRoomQueries_1.toIdCandidates)(targetProjectId);
+            const slabCandidates = (0, chatRoomQueries_1.toIdCandidates)(slabId);
             const rawMsgs = await db.collection('ProductMessage')
                 .find({
                 $or: [
@@ -461,7 +286,7 @@ router.get('/:slabId', auth_1.authenticate, async (req, res) => {
             })
                 .sort({ createdAt: 1 })
                 .toArray();
-            messages = rawMsgs.map(normalizeMessage);
+            messages = rawMsgs.map(chatRoomQueries_1.normalizeMessage);
         }
         else {
             const rawMsgs = await index_1.prisma.productMessage.findMany({
@@ -473,7 +298,7 @@ router.get('/:slabId', auth_1.authenticate, async (req, res) => {
                 },
                 orderBy: { createdAt: 'asc' }
             });
-            messages = rawMsgs.map(normalizeMessage);
+            messages = rawMsgs.map(chatRoomQueries_1.normalizeMessage);
         }
         const unreadCount = messages.filter((m) => (0, dashboardChatHelpers_1.isMessageUnreadForViewer)(m, viewer.userId, viewer.userRole)).length;
         res.json({
@@ -525,7 +350,16 @@ router.post('/:slabId', auth_1.authenticate, async (req, res) => {
         });
         res.json({
             success: true,
-            message: normalizeMessage(newMsg)
+            message: (0, chatRoomQueries_1.normalizeMessage)(newMsg)
+        });
+        void (0, pushService_1.sendChatPushNotifications)({
+            projectId: targetProjectId,
+            slabId: targetSlabId,
+            senderId: viewer.userId,
+            senderName: viewer.userName,
+            senderRole: viewer.userRole,
+            message: cleanMessage,
+            attachments: cleanAttachments
         });
     }
     catch (error) {
@@ -547,8 +381,8 @@ router.patch('/read/:slabId', auth_1.authenticate, async (req, res) => {
         const now = new Date();
         let updatedCount = 0;
         if (db) {
-            const projectCandidates = toIdCandidates(targetProjectId);
-            const slabCandidates = toIdCandidates(slabId);
+            const projectCandidates = (0, chatRoomQueries_1.toIdCandidates)(targetProjectId);
+            const slabCandidates = (0, chatRoomQueries_1.toIdCandidates)(slabId);
             const existingMsgs = await db.collection('ProductMessage')
                 .find({
                 $or: [

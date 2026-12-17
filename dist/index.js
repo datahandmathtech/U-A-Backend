@@ -85,6 +85,8 @@ const packingRoutes_1 = __importDefault(require("./routes/packingRoutes"));
 const productChatRoutes_1 = __importDefault(require("./routes/productChatRoutes"));
 const cashBookRoutes_1 = __importDefault(require("./routes/cashBookRoutes"));
 const maintenanceRoutes_1 = __importDefault(require("./routes/maintenanceRoutes"));
+const pushRoutes_1 = __importDefault(require("./routes/pushRoutes"));
+const pushService_1 = require("./utils/pushService");
 // TCP/TLS Test route for Hostinger Support
 app.get('/api/test-tcp', (req, res) => {
     const tls = require('tls');
@@ -160,6 +162,7 @@ const mountRoutes = (prefix = '') => {
     app.use([`${prefix}/product-chat`, `${prefix}/product_chat`], productChatRoutes_1.default);
     app.use([`${prefix}/cash-book`, `${prefix}/cash_book`], cashBookRoutes_1.default);
     app.use([`${prefix}/maintenance`, `${prefix}/machine-maintenance`], maintenanceRoutes_1.default);
+    app.use(`${prefix}/push`, pushRoutes_1.default);
 };
 mountRoutes('/api');
 // Debug Mongo Route
@@ -245,7 +248,8 @@ app.get('/api/health', async (req, res) => {
 const staticOptions = {
     maxAge: '30d',
     setHeaders: (res, filePath) => {
-        if (filePath.endsWith('.html')) {
+        const normalizedPath = filePath.replace(/\\/g, '/');
+        if (normalizedPath.endsWith('.html') || normalizedPath.endsWith('/sw.js') || normalizedPath.endsWith('/manifest.json')) {
             res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
         }
         else if (filePath.includes(path_1.default.sep + 'assets' + path_1.default.sep) || filePath.includes('/assets/')) {
@@ -282,6 +286,9 @@ process.on('unhandledRejection', (reason, promise) => {
     console.error('[CRASH PREVENTED] Unhandled Rejection at:', promise, 'reason:', reason);
 });
 const cronJobs_1 = require("./utils/cronJobs");
+(0, pushService_1.ensureVapidReady)().catch((err) => {
+    console.warn('VAPID push init notice:', err?.message || err);
+});
 // Start Server
 const rawPort = process.env.PORT || 5000;
 const isNamedPipeOrSocket = isNaN(Number(rawPort));

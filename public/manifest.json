@@ -3,6 +3,7 @@
   "short_name": "Unnati Arts",
   "description": "Unnati Arts Enterprise Resource Planning",
   "start_url": "/",
+  "scope": "/",
   "id": "/",
   "display": "standalone",
   "orientation": "any",

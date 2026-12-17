@@ -711,3 +711,27 @@ model MachineMaintenance {
   @@index([serviceDate])
   @@index([paymentStatus])
 }
+
+model PushSubscription {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String   @db.ObjectId
+  userRole  String   @default("employee")
+  endpoint  String   @unique
+  p256dh    String
+  auth      String
+  userAgent String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+}
+
+model PushConfig {
+  id         String   @id @default(auto()) @map("_id") @db.ObjectId
+  key        String   @unique
+  publicKey  String
+  privateKey String
+  subject    String
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+}

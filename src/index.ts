@@ -90,6 +90,8 @@ import packingRoutes from './routes/packingRoutes';
 import productChatRoutes from './routes/productChatRoutes';
 import cashBookRoutes from './routes/cashBookRoutes';
 import maintenanceRoutes from './routes/maintenanceRoutes';
+import pushRoutes from './routes/pushRoutes';
+import { ensureVapidReady } from './utils/pushService';
 
 // TCP/TLS Test route for Hostinger Support
 app.get('/api/test-tcp', (req, res) => {
@@ -176,6 +178,7 @@ const mountRoutes = (prefix = '') => {
   app.use([`${prefix}/product-chat`, `${prefix}/product_chat`], productChatRoutes);
   app.use([`${prefix}/cash-book`, `${prefix}/cash_book`], cashBookRoutes);
   app.use([`${prefix}/maintenance`, `${prefix}/machine-maintenance`], maintenanceRoutes);
+  app.use(`${prefix}/push`, pushRoutes);
 };
 
 mountRoutes('/api');
@@ -266,7 +269,8 @@ app.get('/api/health', async (req, res) => {
 const staticOptions = {
   maxAge: '30d',
   setHeaders: (res: express.Response, filePath: string) => {
-    if (filePath.endsWith('.html')) {
+    const normalizedPath = filePath.replace(/\\/g, '/');
+    if (normalizedPath.endsWith('.html') || normalizedPath.endsWith('/sw.js') || normalizedPath.endsWith('/manifest.json')) {
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     } else if (filePath.includes(path.sep + 'assets' + path.sep) || filePath.includes('/assets/')) {
       res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
@@ -306,6 +310,10 @@ process.on('unhandledRejection', (reason, promise) => {
 });
 
 import { initCronJobs } from './utils/cronJobs';
+
+ensureVapidReady().catch((err) => {
+  console.warn('VAPID push init notice:', err?.message || err);
+});
 
 // Start Server
 const rawPort = process.env.PORT || 5000;
