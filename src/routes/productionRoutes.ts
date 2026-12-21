@@ -2304,19 +2304,42 @@ router.delete('/:id', authenticate, async (req, res) => {
         });
 
         if (remainingApprovedLogs.length === 0) {
-          await prisma.piece.update({
-            where: { id: pId },
-            data: {
-              status: 'pending',
-              stage: 'Production'
-            }
+          const remainingProdLogs = await prisma.productionLog.findMany({
+            where: {
+              approvalStatus: 'approved',
+              pieceIds: { has: pId }
+            },
+            orderBy: { createdAt: 'desc' },
+            select: { stage: true }
           });
+
+          const latestApprovedStage = remainingProdLogs[0]?.stage
+            ? String(remainingProdLogs[0].stage).replace(' Work', '').trim()
+            : '';
+
+          if (latestApprovedStage) {
+            await prisma.piece.update({
+              where: { id: pId },
+              data: {
+                status: 'completed',
+                stage: latestApprovedStage.startsWith('Polishing') ? 'Polishing' : latestApprovedStage
+              }
+            });
+          } else {
+            await prisma.piece.update({
+              where: { id: pId },
+              data: {
+                status: 'pending',
+                stage: 'Production'
+              }
+            });
+          }
         } else {
           await prisma.piece.update({
             where: { id: pId },
             data: {
-              status: 'pending',
-              stage: deletedStage || remainingApprovedLogs[0]?.stage || 'Production'
+              status: deletedStagePrefix === 'Dispatch' || deletedStagePrefix === 'Packing' ? 'completed' : 'pending',
+              stage: remainingApprovedLogs[0]?.stage || deletedStage || 'Production'
             }
           });
         }

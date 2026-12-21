@@ -2199,20 +2199,42 @@ router.delete('/:id', authMiddleware_1.authenticate, async (req, res) => {
                     orderBy: { createdAt: 'desc' }
                 });
                 if (remainingApprovedLogs.length === 0) {
-                    await index_1.prisma.piece.update({
-                        where: { id: pId },
-                        data: {
-                            status: 'pending',
-                            stage: 'Production'
-                        }
+                    const remainingProdLogs = await index_1.prisma.productionLog.findMany({
+                        where: {
+                            approvalStatus: 'approved',
+                            pieceIds: { has: pId }
+                        },
+                        orderBy: { createdAt: 'desc' },
+                        select: { stage: true }
                     });
+                    const latestApprovedStage = remainingProdLogs[0]?.stage
+                        ? String(remainingProdLogs[0].stage).replace(' Work', '').trim()
+                        : '';
+                    if (latestApprovedStage) {
+                        await index_1.prisma.piece.update({
+                            where: { id: pId },
+                            data: {
+                                status: 'completed',
+                                stage: latestApprovedStage.startsWith('Polishing') ? 'Polishing' : latestApprovedStage
+                            }
+                        });
+                    }
+                    else {
+                        await index_1.prisma.piece.update({
+                            where: { id: pId },
+                            data: {
+                                status: 'pending',
+                                stage: 'Production'
+                            }
+                        });
+                    }
                 }
                 else {
                     await index_1.prisma.piece.update({
                         where: { id: pId },
                         data: {
-                            status: 'pending',
-                            stage: deletedStage || remainingApprovedLogs[0]?.stage || 'Production'
+                            status: deletedStagePrefix === 'Dispatch' || deletedStagePrefix === 'Packing' ? 'completed' : 'pending',
+                            stage: remainingApprovedLogs[0]?.stage || deletedStage || 'Production'
                         }
                     });
                 }
