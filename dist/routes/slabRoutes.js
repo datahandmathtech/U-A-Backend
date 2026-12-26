@@ -145,7 +145,7 @@ router.get('/project-hierarchy', authMiddleware_1.authenticate, async (req, res)
                         slabs: slabsWithProduction
                     };
                 });
-                fastCache_1.fastCache.set(cacheKey, cleanProjects, 30);
+                fastCache_1.fastCache.set(cacheKey, cleanProjects, 60);
                 return res.json(cleanProjects);
             }
             catch (mErr) {
@@ -288,7 +288,7 @@ router.get('/project-hierarchy', authMiddleware_1.authenticate, async (req, res)
                 slabs: slabsWithProduction
             };
         });
-        fastCache_1.fastCache.set(cacheKey, cleanProjects, 30);
+        fastCache_1.fastCache.set(cacheKey, cleanProjects, 60);
         res.json(cleanProjects);
     }
     catch (error) {
@@ -415,12 +415,30 @@ router.get('/project/:projectId', authMiddleware_1.authenticate, async (req, res
                     }).sort({ pieceNumber: 1, createdAt: 1 }).toArray();
                     const pieceIds = rawPieces.map((p) => p._id.toString());
                     const pieceObjIds = rawPieces.map((p) => p._id);
-                    const rawPieceLogs = await db.collection('PieceLog').find({
-                        $or: [
-                            { pieceId: { $in: pieceIds } },
-                            { pieceId: { $in: pieceObjIds } }
-                        ]
-                    }).sort({ createdAt: -1 }).toArray();
+                    const sourceMatIds = rawPieces.map((p) => p.sourceMaterialId).filter(Boolean);
+                    const sourceMatObjIds = sourceMatIds
+                        .filter((id) => mongoose.Types.ObjectId.isValid(id?.toString()))
+                        .map((id) => new mongoose.Types.ObjectId(id.toString()));
+                    const allSourceMatLookup = Array.from(new Set([...sourceMatIds.map((id) => id.toString()), ...sourceMatObjIds]));
+                    const slabInvIds = rawSlabs.map((s) => s.inventoryId).filter(Boolean);
+                    const [rawPieceLogs, rawProjMats] = await Promise.all([
+                        pieceIds.length > 0
+                            ? db.collection('PieceLog').find({
+                                $or: [
+                                    { pieceId: { $in: pieceIds } },
+                                    { pieceId: { $in: pieceObjIds } }
+                                ]
+                            }).sort({ createdAt: -1 }).toArray()
+                            : Promise.resolve([]),
+                        allSourceMatLookup.length > 0
+                            ? db.collection('ProjectMaterial').find({
+                                $or: [
+                                    { _id: { $in: allSourceMatLookup } },
+                                    { id: { $in: sourceMatIds.map((id) => id.toString()) } }
+                                ]
+                            }).toArray()
+                            : Promise.resolve([])
+                    ]);
                     const pieceLogMap = new Map();
                     const seenPieceStageKey = new Set();
                     const duplicatePieceLogIds = [];
@@ -475,20 +493,6 @@ router.get('/project/:projectId', authMiddleware_1.authenticate, async (req, res
                     if (duplicatePieceLogIds.length > 0) {
                         db.collection('PieceLog').deleteMany({ _id: { $in: duplicatePieceLogIds } }).catch(() => { });
                     }
-                    const sourceMatIds = rawPieces.map((p) => p.sourceMaterialId).filter(Boolean);
-                    const sourceMatObjIds = sourceMatIds
-                        .filter((id) => mongoose.Types.ObjectId.isValid(id?.toString()))
-                        .map((id) => new mongoose.Types.ObjectId(id.toString()));
-                    const allSourceMatLookup = Array.from(new Set([...sourceMatIds.map((id) => id.toString()), ...sourceMatObjIds]));
-                    const slabInvIds = rawSlabs.map((s) => s.inventoryId).filter(Boolean);
-                    const rawProjMats = allSourceMatLookup.length > 0
-                        ? await db.collection('ProjectMaterial').find({
-                            $or: [
-                                { _id: { $in: allSourceMatLookup } },
-                                { id: { $in: sourceMatIds.map((id) => id.toString()) } }
-                            ]
-                        }).toArray()
-                        : [];
                     const invIds = Array.from(new Set([
                         ...rawProjMats.map((pm) => pm.inventoryId).filter(Boolean),
                         ...slabInvIds
@@ -748,7 +752,7 @@ router.get('/project/:projectId', authMiddleware_1.authenticate, async (req, res
                             s.name = `${s.name} (${count + 1})`;
                         }
                     });
-                    fastCache_1.fastCache.set(cacheKey, slabs, 30);
+                    fastCache_1.fastCache.set(cacheKey, slabs, 60);
                     return slabs;
                 }
                 catch (err) {

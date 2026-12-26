@@ -6,6 +6,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.getUnreadCountsForUsers = exports.getActiveProjectMap = exports.getWorkOrderChatMaps = exports.normalizeMessage = exports.toIdCandidates = void 0;
 const mongoose_1 = __importDefault(require("mongoose"));
 const index_1 = require("../index");
+const fastCache_1 = require("./fastCache");
 const dashboardChatHelpers_1 = require("./dashboardChatHelpers");
 const toIdCandidates = (id) => {
     const candidates = [String(id)];
@@ -47,6 +48,13 @@ const toProjectRoomMeta = (id, p, firstSlabId) => ({
  * and classifies them cleanly into Active Work Orders vs Completed Work Orders.
  */
 const getWorkOrderChatMaps = async (db) => {
+    const cachedMaps = fastCache_1.fastCache.get('work_order_chat_maps_v1');
+    if (cachedMaps) {
+        return {
+            activeMap: new Map(cachedMaps.activeEntries),
+            completedMap: new Map(cachedMaps.completedEntries)
+        };
+    }
     const activeMap = new Map();
     const completedMap = new Map();
     const firstSlabMap = new Map();
@@ -124,6 +132,10 @@ const getWorkOrderChatMaps = async (db) => {
                 activeMap.set(pId, meta);
             }
         }
+        fastCache_1.fastCache.set('work_order_chat_maps_v1', {
+            activeEntries: Array.from(activeMap.entries()),
+            completedEntries: Array.from(completedMap.entries())
+        }, 60);
         return { activeMap, completedMap };
     }
     const projects = await index_1.prisma.project.findMany({
@@ -180,6 +192,10 @@ const getWorkOrderChatMaps = async (db) => {
             activeMap.set(p.id, meta);
         }
     }
+    fastCache_1.fastCache.set('work_order_chat_maps_v1', {
+        activeEntries: Array.from(activeMap.entries()),
+        completedEntries: Array.from(completedMap.entries())
+    }, 60);
     return { activeMap, completedMap };
 };
 exports.getWorkOrderChatMaps = getWorkOrderChatMaps;

@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { prisma } from '../index';
+import { fastCache } from './fastCache';
 import {
   WORK_ORDER_CHAT_PROJECT_STATUSES,
   classifyWorkOrderForChat,
@@ -48,6 +49,14 @@ const toProjectRoomMeta = (id: string, p: any, firstSlabId: string) => ({
  * and classifies them cleanly into Active Work Orders vs Completed Work Orders.
  */
 export const getWorkOrderChatMaps = async (db: any) => {
+  const cachedMaps = fastCache.get('work_order_chat_maps_v1');
+  if (cachedMaps) {
+    return {
+      activeMap: new Map<string, any>(cachedMaps.activeEntries),
+      completedMap: new Map<string, any>(cachedMaps.completedEntries)
+    };
+  }
+
   const activeMap = new Map<string, any>();
   const completedMap = new Map<string, any>();
   const firstSlabMap = new Map<string, string>();
@@ -127,6 +136,14 @@ export const getWorkOrderChatMaps = async (db: any) => {
         activeMap.set(pId, meta);
       }
     }
+    fastCache.set(
+      'work_order_chat_maps_v1',
+      {
+        activeEntries: Array.from(activeMap.entries()),
+        completedEntries: Array.from(completedMap.entries())
+      },
+      60
+    );
     return { activeMap, completedMap };
   }
 
@@ -184,6 +201,14 @@ export const getWorkOrderChatMaps = async (db: any) => {
       activeMap.set(p.id, meta);
     }
   }
+  fastCache.set(
+    'work_order_chat_maps_v1',
+    {
+      activeEntries: Array.from(activeMap.entries()),
+      completedEntries: Array.from(completedMap.entries())
+    },
+    60
+  );
   return { activeMap, completedMap };
 };
 

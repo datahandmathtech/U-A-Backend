@@ -96,6 +96,10 @@ router.get('/rooms/summary', auth_1.authenticate, async (req, res) => {
     try {
         const db = mongoose_1.default.connection?.db;
         const viewer = await resolveViewer(req, db);
+        const cacheKey = `chat_rooms_${viewer.userId}_${viewer.userRole}`;
+        const cached = fastCache_1.fastCache.get(cacheKey);
+        if (cached)
+            return res.json(cached);
         const { activeMap, completedMap } = await (0, chatRoomQueries_1.getWorkOrderChatMaps)(db);
         const activeProjectIds = Array.from(activeMap.keys());
         const completedProjectIds = Array.from(completedMap.keys());
@@ -179,13 +183,15 @@ router.get('/rooms/summary', auth_1.authenticate, async (req, res) => {
         });
         const rooms = sortRooms(activeProjectIds.map((pId) => buildRoomDto(pId, activeMap.get(pId), false)));
         const completedRooms = sortRooms(completedProjectIds.map((pId) => buildRoomDto(pId, completedMap.get(pId), true)));
-        res.json({
+        const payload = {
             totalUnread,
             roomsCount: rooms.length,
             completedCount: completedRooms.length,
             rooms,
             completedRooms
-        });
+        };
+        fastCache_1.fastCache.set(cacheKey, payload, 30);
+        res.json(payload);
     }
     catch (error) {
         console.error('Error fetching chat rooms summary:', error);
@@ -197,6 +203,10 @@ router.get('/unread/admin-alerts', auth_1.authenticate, async (req, res) => {
     try {
         const db = mongoose_1.default.connection?.db;
         const viewer = await resolveViewer(req, db);
+        const cacheKey = `chat_alerts_${viewer.userId}_${viewer.userRole}`;
+        const cached = fastCache_1.fastCache.get(cacheKey);
+        if (cached)
+            return res.json(cached);
         const activeProjectMap = await (0, chatRoomQueries_1.getActiveProjectMap)(db);
         const activeProjectIds = Array.from(activeProjectMap.keys());
         if (activeProjectIds.length === 0) {
@@ -252,11 +262,13 @@ router.get('/unread/admin-alerts', auth_1.authenticate, async (req, res) => {
             }
         }
         const alerts = Array.from(projectAlertMap.values());
-        res.json({
+        const payload = {
             totalUnread,
             alertsCount: alerts.length,
             alerts
-        });
+        };
+        fastCache_1.fastCache.set(cacheKey, payload, 30);
+        res.json(payload);
     }
     catch (error) {
         console.error('Error fetching user chat alerts:', error);
@@ -348,6 +360,8 @@ router.post('/:slabId', auth_1.authenticate, async (req, res) => {
                 readBy: initialReadBy
             }
         });
+        fastCache_1.fastCache.invalidate('chat_rooms_');
+        fastCache_1.fastCache.invalidate('chat_alerts_');
         res.json({
             success: true,
             message: (0, chatRoomQueries_1.normalizeMessage)(newMsg)
@@ -463,6 +477,8 @@ router.patch('/read/:slabId', auth_1.authenticate, async (req, res) => {
                 updatedCount += 1;
             }
         }
+        fastCache_1.fastCache.invalidate('chat_rooms_');
+        fastCache_1.fastCache.invalidate('chat_alerts_');
         res.json({
             success: true,
             updatedCount

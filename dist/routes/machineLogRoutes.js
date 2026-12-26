@@ -78,7 +78,7 @@ router.get('/', authMiddleware_1.authenticate, async (req, res) => {
                     project: l.projectId ? projectMap.get(l.projectId.toString()) : null,
                     operator: l.operatorId ? userMap.get(l.operatorId.toString()) : null
                 }));
-                fastCache_1.fastCache.set('all_machine_logs', logs, 10);
+                fastCache_1.fastCache.set('all_machine_logs', logs, 45);
                 return res.json(logs);
             }
             catch (err) {
@@ -122,7 +122,7 @@ router.get('/', authMiddleware_1.authenticate, async (req, res) => {
                 isCarryForward: Boolean(l.isCarryForward)
             }));
         }
-        fastCache_1.fastCache.set('all_machine_logs', logs, 10);
+        fastCache_1.fastCache.set('all_machine_logs', logs, 45);
         res.json(logs);
     }
     catch (error) {

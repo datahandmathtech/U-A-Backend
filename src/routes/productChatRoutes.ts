@@ -113,6 +113,10 @@ router.get('/rooms/summary', authenticate, async (req: any, res: any) => {
   try {
     const db = mongoose.connection?.db;
     const viewer = await resolveViewer(req, db);
+    const cacheKey = `chat_rooms_${viewer.userId}_${viewer.userRole}`;
+    const cached = fastCache.get(cacheKey);
+    if (cached) return res.json(cached);
+
     const { activeMap, completedMap } = await getWorkOrderChatMaps(db);
     const activeProjectIds = Array.from(activeMap.keys());
     const completedProjectIds = Array.from(completedMap.keys());
@@ -209,13 +213,15 @@ router.get('/rooms/summary', authenticate, async (req: any, res: any) => {
       completedProjectIds.map((pId) => buildRoomDto(pId, completedMap.get(pId), true))
     );
 
-    res.json({
+    const payload = {
       totalUnread,
       roomsCount: rooms.length,
       completedCount: completedRooms.length,
       rooms,
       completedRooms
-    });
+    };
+    fastCache.set(cacheKey, payload, 30);
+    res.json(payload);
   } catch (error: any) {
     console.error('Error fetching chat rooms summary:', error);
     res.status(500).json({ message: error.message || 'Failed to fetch chat rooms summary' });
@@ -227,6 +233,10 @@ router.get('/unread/admin-alerts', authenticate, async (req: any, res: any) => {
   try {
     const db = mongoose.connection?.db;
     const viewer = await resolveViewer(req, db);
+    const cacheKey = `chat_alerts_${viewer.userId}_${viewer.userRole}`;
+    const cached = fastCache.get(cacheKey);
+    if (cached) return res.json(cached);
+
     const activeProjectMap = await getActiveProjectMap(db);
     const activeProjectIds = Array.from(activeProjectMap.keys());
 
@@ -284,11 +294,13 @@ router.get('/unread/admin-alerts', authenticate, async (req: any, res: any) => {
     }
 
     const alerts = Array.from(projectAlertMap.values());
-    res.json({
+    const payload = {
       totalUnread,
       alertsCount: alerts.length,
       alerts
-    });
+    };
+    fastCache.set(cacheKey, payload, 30);
+    res.json(payload);
   } catch (error: any) {
     console.error('Error fetching user chat alerts:', error);
     res.status(500).json({ message: error.message || 'Failed to fetch alerts' });
@@ -389,6 +401,9 @@ router.post('/:slabId', authenticate, async (req: any, res: any) => {
         readBy: initialReadBy as any
       }
     });
+
+    fastCache.invalidate('chat_rooms_');
+    fastCache.invalidate('chat_alerts_');
 
     res.json({
       success: true,
@@ -518,6 +533,9 @@ router.patch('/read/:slabId', authenticate, async (req: any, res: any) => {
         updatedCount += 1;
       }
     }
+
+    fastCache.invalidate('chat_rooms_');
+    fastCache.invalidate('chat_alerts_');
 
     res.json({
       success: true,

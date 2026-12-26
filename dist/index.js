@@ -33,8 +33,29 @@ exports.prisma = globalForPrisma.prisma ||
     });
 globalForPrisma.prisma = exports.prisma;
 const mongoose_1 = __importDefault(require("mongoose"));
+const ensurePerformanceIndexes = async (db) => {
+    if (!db)
+        return;
+    const tasks = [
+        ['Quotation', { projectId: 1, createdAt: -1 }],
+        ['ProductMessage', { projectId: 1, createdAt: 1 }],
+        ['ProductionLog', { projectId: 1, createdAt: -1 }],
+        ['ProductionLog', { slabId: 1 }],
+        ['ProductionLog', { transactionType: 1, createdAt: -1 }],
+        ['ProjectMaterial', { projectId: 1 }],
+        ['ProjectMaterial', { inventoryId: 1 }],
+        ['Slab', { projectId: 1 }],
+        ['Piece', { slabId: 1 }],
+        ['PieceLog', { pieceId: 1, createdAt: -1 }],
+        ['ProjectClosure', { projectId: 1 }],
+    ];
+    await Promise.allSettled(tasks.map(([col, spec, opts]) => db.collection(col).createIndex(spec, { background: true, ...(opts || {}) })));
+};
 mongoose_1.default.connect(effectiveDbUrl).then(() => {
     console.log('MongoDB (Mongoose) connected successfully');
+    ensurePerformanceIndexes(mongoose_1.default.connection.db).catch((err) => {
+        console.warn('Index creation warning:', err?.message || err);
+    });
 }).catch((err) => {
     console.error('MongoDB connection error:', err.message);
 });

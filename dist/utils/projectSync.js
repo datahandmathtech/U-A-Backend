@@ -10,8 +10,13 @@ const invalidateProjectCaches = (projectId) => {
     fastCache_1.fastCache.invalidate('project_hierarchy_v2');
     fastCache_1.fastCache.invalidate('project_hierarchy_v3');
     fastCache_1.fastCache.invalidate('all_names_v2');
+    fastCache_1.fastCache.invalidate('work_order_chat_maps');
+    fastCache_1.fastCache.invalidate('chat_alerts_');
+    fastCache_1.fastCache.invalidate('chat_rooms_');
+    fastCache_1.fastCache.invalidate('prod_');
     if (projectId) {
         fastCache_1.fastCache.invalidate(`slabs_project_v3_${projectId}`);
+        fastCache_1.fastCache.invalidate(`prod_project_${projectId}`);
     }
 };
 exports.invalidateProjectCaches = invalidateProjectCaches;

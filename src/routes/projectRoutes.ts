@@ -30,10 +30,40 @@ router.get('/', authenticate, async (req, res) => {
         const projectObjIds = projectIds.map((id: string) => mongoose.Types.ObjectId.isValid(id) ? new mongoose.Types.ObjectId(id) : id);
         
         const [rawSlabs, rawQuotes, rawUsers, rawClosures] = await Promise.all([
-          db.collection('Slab').find({ $or: [{ projectId: { $in: projectIds } }, { projectId: { $in: projectObjIds } }] }).toArray(),
-          db.collection('Quotation').find({ $or: [{ projectId: { $in: projectIds } }, { projectId: { $in: projectObjIds } }] }).sort({ createdAt: -1 }).toArray(),
+          db.collection('Slab').find(
+            { $or: [{ projectId: { $in: projectIds } }, { projectId: { $in: projectObjIds } }] },
+            { projection: { projectId: 1, name: 1, size: 1, status: 1, requiredStages: 1 } }
+          ).toArray(),
+          db.collection('Quotation').aggregate([
+            { $match: { $or: [{ projectId: { $in: projectIds } }, { projectId: { $in: projectObjIds } }] } },
+            { $sort: { createdAt: -1 } },
+            { $group: { _id: '$projectId', doc: { $first: '$$ROOT' } } },
+            { $replaceRoot: { newRoot: '$doc' } },
+            {
+              $project: {
+                projectId: 1,
+                createdAt: 1,
+                'products.id': 1,
+                'products.name': 1,
+                'products.productName': 1,
+                'products.category': 1,
+                'products.qty': 1,
+                'products.length': 1,
+                'products.width': 1,
+                'products.breadth': 1,
+                'products.thickness': 1,
+                'products.unit': 1,
+                'products.dimensionUnit': 1,
+                'products.size': 1,
+                'products.sqft': 1
+              }
+            }
+          ]).toArray(),
           db.collection('User').find({}, { projection: { name: 1 } }).toArray(),
-          db.collection('ProjectClosure').find({ $or: [{ projectId: { $in: projectIds } }, { projectId: { $in: projectObjIds } }] }).toArray()
+          db.collection('ProjectClosure').find(
+            { $or: [{ projectId: { $in: projectIds } }, { projectId: { $in: projectObjIds } }] },
+            { projection: { projectId: 1, status: 1 } }
+          ).toArray()
         ]);
 
         const closureMap = new Map();
@@ -44,7 +74,10 @@ router.get('/', authenticate, async (req, res) => {
         const slabIds = rawSlabs.map((s: any) => s._id.toString());
         const slabObjIds = slabIds.map((id: string) => mongoose.Types.ObjectId.isValid(id) ? new mongoose.Types.ObjectId(id) : id);
         
-        const rawPieces = await db.collection('Piece').find({ $or: [{ slabId: { $in: slabIds } }, { slabId: { $in: slabObjIds } }] }).toArray();
+        const rawPieces = await db.collection('Piece').find(
+          { $or: [{ slabId: { $in: slabIds } }, { slabId: { $in: slabObjIds } }] },
+          { projection: { slabId: 1, stage: 1, status: 1, size: 1, productName: 1, logs: 1 } }
+        ).toArray();
 
         const userMap = new Map();
         rawUsers.forEach((u: any) => userMap.set(u._id.toString(), u.name));
@@ -59,7 +92,14 @@ router.get('/', authenticate, async (req, res) => {
         rawPieces.forEach((p: any) => {
           const sId = p.slabId?.toString();
           if (!pieceMap.has(sId)) pieceMap.set(sId, []);
-          pieceMap.get(sId).push(p);
+          pieceMap.get(sId).push({
+            id: p._id.toString(),
+            stage: p.stage,
+            status: p.status,
+            size: p.size,
+            ...(p.productName ? { productName: p.productName } : {}),
+            ...(p.logs ? { logs: p.logs } : {})
+          });
         });
 
         const slabMap = new Map();
@@ -89,11 +129,39 @@ router.get('/', authenticate, async (req, res) => {
             projSlabs,
             firstQuote ? [{ ...firstQuote, id: firstQuote._id.toString() }] : []
           );
+          const compactProducts = Array.isArray(mergedProducts)
+            ? mergedProducts.map((mp: any) =>
+                projSlabs.length > 0
+                  ? {
+                      id: mp.id,
+                      name: mp.name,
+                      ...(mp.productName && mp.productName !== mp.name ? { productName: mp.productName } : {}),
+                      ...(mp.category ? { category: mp.category } : {}),
+                      ...(mp.qty ? { qty: mp.qty } : {}),
+                      ...(mp.size ? { size: mp.size } : {})
+                    }
+                  : {
+                      id: mp.id,
+                      name: mp.name,
+                      ...(mp.productName ? { productName: mp.productName } : {}),
+                      ...(mp.category ? { category: mp.category } : {}),
+                      qty: mp.qty,
+                      length: mp.length,
+                      width: mp.width,
+                      breadth: mp.breadth,
+                      thickness: mp.thickness,
+                      unit: mp.unit,
+                      dimensionUnit: mp.dimensionUnit,
+                      size: mp.size,
+                      sqft: mp.sqft
+                    }
+              )
+            : [];
           let calculatedTotalPieces = Number(p.totalPieces) || 0;
           if (projSlabs.length > 0) {
             calculatedTotalPieces = projSlabs.length;
-          } else if (calculatedTotalPieces <= 0 && Array.isArray(mergedProducts) && mergedProducts.length > 0) {
-            const sum = mergedProducts.reduce((acc: number, curr: any) => acc + (Number(curr.qty) || 0), 0);
+          } else if (calculatedTotalPieces <= 0 && compactProducts.length > 0) {
+            const sum = compactProducts.reduce((acc: number, curr: any) => acc + (Number(curr.qty) || 0), 0);
             if (sum > 0) calculatedTotalPieces = sum;
           }
 
@@ -125,12 +193,12 @@ router.get('/', authenticate, async (req, res) => {
             projectClosure: closureRecord,
             createdAt: p.createdAt,
             updatedAt: p.updatedAt,
-            products: mergedProducts,
+            products: compactProducts,
             slabs: projSlabs
           };
         });
 
-        fastCache.set('all_projects', enrichedProjects, 60);
+        fastCache.set('all_projects', enrichedProjects, 120);
         return res.json(enrichedProjects);
       } catch (mErr) {
         console.warn('Mongoose project fetch failed, falling back to Prisma:', mErr);

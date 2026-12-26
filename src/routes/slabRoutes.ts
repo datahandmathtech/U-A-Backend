@@ -165,7 +165,7 @@ router.get('/project-hierarchy', authenticate, async (req, res) => {
           };
         });
 
-        fastCache.set(cacheKey, cleanProjects, 30);
+        fastCache.set(cacheKey, cleanProjects, 60);
         return res.json(cleanProjects);
       } catch (mErr) {
         console.warn('Mongoose project hierarchy query failed:', mErr);
@@ -322,7 +322,7 @@ router.get('/project-hierarchy', authenticate, async (req, res) => {
       };
     });
 
-    fastCache.set(cacheKey, cleanProjects, 30);
+    fastCache.set(cacheKey, cleanProjects, 60);
     res.json(cleanProjects);
   } catch (error) {
     res.status(500).json({ message: 'Error fetching project hierarchy', error });
@@ -460,12 +460,32 @@ router.get('/project/:projectId', authenticate, async (req, res) => {
           const pieceIds = rawPieces.map((p: any) => p._id.toString());
           const pieceObjIds = rawPieces.map((p: any) => p._id);
 
-          const rawPieceLogs = await db.collection('PieceLog').find({
-            $or: [
-              { pieceId: { $in: pieceIds } },
-              { pieceId: { $in: pieceObjIds } }
-            ]
-          }).sort({ createdAt: -1 }).toArray();
+          const sourceMatIds = rawPieces.map((p: any) => p.sourceMaterialId).filter(Boolean);
+          const sourceMatObjIds = sourceMatIds
+            .filter((id: any) => mongoose.Types.ObjectId.isValid(id?.toString()))
+            .map((id: any) => new mongoose.Types.ObjectId(id.toString()));
+          const allSourceMatLookup = Array.from(new Set([...sourceMatIds.map((id: any) => id.toString()), ...sourceMatObjIds]));
+
+          const slabInvIds = rawSlabs.map((s: any) => s.inventoryId).filter(Boolean);
+
+          const [rawPieceLogs, rawProjMats] = await Promise.all([
+            pieceIds.length > 0
+              ? db.collection('PieceLog').find({
+                  $or: [
+                    { pieceId: { $in: pieceIds } },
+                    { pieceId: { $in: pieceObjIds } }
+                  ]
+                }).sort({ createdAt: -1 }).toArray()
+              : Promise.resolve([]),
+            allSourceMatLookup.length > 0
+              ? db.collection('ProjectMaterial').find({
+                  $or: [
+                    { _id: { $in: allSourceMatLookup } },
+                    { id: { $in: sourceMatIds.map((id: any) => id.toString()) } }
+                  ]
+                }).toArray()
+              : Promise.resolve([])
+          ]);
 
           const pieceLogMap = new Map();
           const seenPieceStageKey = new Set<string>();
@@ -522,23 +542,6 @@ router.get('/project/:projectId', authenticate, async (req, res) => {
           if (duplicatePieceLogIds.length > 0) {
             db.collection('PieceLog').deleteMany({ _id: { $in: duplicatePieceLogIds } }).catch(() => {});
           }
-
-          const sourceMatIds = rawPieces.map((p: any) => p.sourceMaterialId).filter(Boolean);
-          const sourceMatObjIds = sourceMatIds
-            .filter((id: any) => mongoose.Types.ObjectId.isValid(id?.toString()))
-            .map((id: any) => new mongoose.Types.ObjectId(id.toString()));
-          const allSourceMatLookup = Array.from(new Set([...sourceMatIds.map((id: any) => id.toString()), ...sourceMatObjIds]));
-
-          const slabInvIds = rawSlabs.map((s: any) => s.inventoryId).filter(Boolean);
-
-          const rawProjMats = allSourceMatLookup.length > 0
-            ? await db.collection('ProjectMaterial').find({
-                $or: [
-                  { _id: { $in: allSourceMatLookup } },
-                  { id: { $in: sourceMatIds.map((id: any) => id.toString()) } }
-                ]
-              }).toArray()
-            : [];
 
           const invIds = Array.from(new Set([
             ...rawProjMats.map((pm: any) => pm.inventoryId).filter(Boolean),
@@ -815,7 +818,7 @@ router.get('/project/:projectId', authenticate, async (req, res) => {
             }
           });
 
-          fastCache.set(cacheKey, slabs, 30);
+          fastCache.set(cacheKey, slabs, 60);
           return slabs;
         } catch (err) {
           console.warn('Mongoose slab query failed, falling back to Prisma:', err);

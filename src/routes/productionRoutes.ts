@@ -10,6 +10,9 @@ const router = Router();
 // Get production logs
 router.get('/', authenticate, async (req, res) => {
   try {
+    const cached = fastCache.get('prod_all_logs_v1');
+    if (cached) return res.json(cached);
+
     const mongoose = require('mongoose');
     let db = mongoose.connection?.db;
 
@@ -42,6 +45,7 @@ router.get('/', authenticate, async (req, res) => {
           machine: l.machineId ? machineMap.get(l.machineId.toString()) : null
         }));
 
+        fastCache.set('prod_all_logs_v1', enrichedLogs, 45);
         return res.json(enrichedLogs);
       } catch (mErr) {
         console.warn('Mongoose production logs query failed, falling back to Prisma:', mErr);
@@ -52,6 +56,7 @@ router.get('/', authenticate, async (req, res) => {
       orderBy: { createdAt: 'desc' },
       include: { project: { select: { name: true } }, machine: { select: { name: true } } }
     });
+    fastCache.set('prod_all_logs_v1', logs, 45);
     res.json(logs);
   } catch (error) {
     res.status(500).json({ message: 'Server error fetching production logs' });
@@ -217,45 +222,61 @@ router.get('/work-orders', authenticate, async (req, res) => {
 router.get('/project/:projectId', authenticate, async (req, res) => {
   try {
     const { projectId } = req.params;
+    const cacheKey = `prod_project_${projectId}`;
+    const cached = fastCache.get(cacheKey);
+    if (cached) return res.json(cached);
+
     const mongoose = require('mongoose');
     let db = mongoose.connection?.db;
 
-    // Auto-reconcile orphaned ProductionLogs when slabs/pieces have been deleted
-    const activeSlabs = await prisma.slab.findMany({
-      where: { projectId: String(projectId) },
-      select: { id: true, name: true, createdAt: true, pieces: { select: { id: true, productName: true } } }
-    });
-    if (activeSlabs.length === 0) {
-      await Promise.all([
-        prisma.productionLog.deleteMany({ where: { projectId: String(projectId) } }).catch(() => {}),
-        prisma.machineLog.deleteMany({ where: { projectId: String(projectId) } }).catch(() => {}),
-        prisma.crate.deleteMany({ where: { projectId: String(projectId) } }).catch(() => {}),
-        prisma.dispatch.deleteMany({ where: { projectId: String(projectId) } }).catch(() => {})
-      ]);
-      return res.json([]);
-    }
-    const validIds = new Set<string>();
-    const validNames = new Set<string>();
-    let oldestSlabTime = Infinity;
-    activeSlabs.forEach((s: any) => {
-      validIds.add(String(s.id));
-      if (s.name) validNames.add(String(s.name).trim().toLowerCase());
-      if (s.createdAt) {
-        const t = new Date(s.createdAt).getTime();
-        if (!isNaN(t) && t < oldestSlabTime) oldestSlabTime = t;
-      }
-      if (Array.isArray(s.pieces)) {
-        s.pieces.forEach((p: any) => {
-          validIds.add(String(p.id));
-          if (p.productName) validNames.add(String(p.productName).trim().toLowerCase());
-        });
-      }
-    });
-
     if (db) {
       try {
-        const query = { $or: [{ projectId: String(projectId) }, { projectId: mongoose.Types.ObjectId.isValid(projectId) ? new mongoose.Types.ObjectId(projectId) : projectId }] };
-        const rawLogs = await db.collection('ProductionLog').find(query).sort({ createdAt: 1 }).toArray();
+        const projObjId = mongoose.Types.ObjectId.isValid(projectId) ? new mongoose.Types.ObjectId(projectId) : null;
+        const projQuery = projObjId
+          ? { $or: [{ projectId: String(projectId) }, { projectId: projObjId }] }
+          : { projectId: String(projectId) };
+
+        const [rawSlabs, rawLogs] = await Promise.all([
+          db.collection('Slab').find(projQuery, { projection: { _id: 1, name: 1, createdAt: 1 } }).toArray(),
+          db.collection('ProductionLog').find(projQuery).sort({ createdAt: 1 }).toArray()
+        ]);
+
+        if (rawSlabs.length === 0) {
+          if (rawLogs.length > 0) {
+            db.collection('ProductionLog').deleteMany(projQuery).catch(() => {});
+          }
+          db.collection('MachineLog').deleteMany(projQuery).catch(() => {});
+          db.collection('Crate').deleteMany(projQuery).catch(() => {});
+          db.collection('Dispatch').deleteMany(projQuery).catch(() => {});
+          fastCache.set(cacheKey, [], 45);
+          return res.json([]);
+        }
+
+        const slabIds = rawSlabs.map((s: any) => s._id.toString());
+        const slabObjIds = rawSlabs.map((s: any) => s._id);
+        const rawPieces = rawLogs.length > 0
+          ? await db.collection('Piece').find(
+              { $or: [{ slabId: { $in: slabIds } }, { slabId: { $in: slabObjIds } }] },
+              { projection: { _id: 1, productName: 1 } }
+            ).toArray()
+          : [];
+
+        const validIds = new Set<string>();
+        const validNames = new Set<string>();
+        let oldestSlabTime = Infinity;
+        rawSlabs.forEach((s: any) => {
+          validIds.add(s._id.toString());
+          if (s.name) validNames.add(String(s.name).trim().toLowerCase());
+          if (s.createdAt) {
+            const t = new Date(s.createdAt).getTime();
+            if (!isNaN(t) && t < oldestSlabTime) oldestSlabTime = t;
+          }
+        });
+        rawPieces.forEach((p: any) => {
+          validIds.add(p._id.toString());
+          if (p.productName) validNames.add(String(p.productName).trim().toLowerCase());
+        });
+
         const orphanLogIds: any[] = [];
         const validRawLogs = rawLogs.filter((l: any) => {
           const logPieceIds = Array.isArray(l.pieceIds) ? l.pieceIds.map(String) : [];
@@ -288,9 +309,11 @@ router.get('/project/:projectId', authenticate, async (req, res) => {
           }
           return true;
         });
+
         if (orphanLogIds.length > 0) {
           db.collection('ProductionLog').deleteMany({ _id: { $in: orphanLogIds } }).catch(() => {});
         }
+
         const machineIds = validRawLogs.map((l: any) => l.machineId).filter(Boolean);
         const workerIds = validRawLogs.map((l: any) => l.workerId).filter(Boolean);
 
@@ -298,8 +321,12 @@ router.get('/project/:projectId', authenticate, async (req, res) => {
         const workerObjIds = workerIds.filter((wId: string) => mongoose.Types.ObjectId.isValid(wId)).map((wId: string) => new mongoose.Types.ObjectId(wId));
 
         const [rawMachines, rawWorkers] = await Promise.all([
-          db.collection('Machine').find({ $or: [{ _id: { $in: machineObjIds } }, { id: { $in: machineIds } }] }, { projection: { name: 1 } }).toArray(),
-          db.collection('Staff').find({ $or: [{ _id: { $in: workerObjIds } }, { id: { $in: workerIds } }] }, { projection: { name: 1 } }).toArray()
+          machineIds.length > 0
+            ? db.collection('Machine').find({ $or: [{ _id: { $in: machineObjIds } }, { id: { $in: machineIds } }] }, { projection: { name: 1 } }).toArray()
+            : Promise.resolve([]),
+          workerIds.length > 0
+            ? db.collection('Staff').find({ $or: [{ _id: { $in: workerObjIds } }, { id: { $in: workerIds } }] }, { projection: { name: 1 } }).toArray()
+            : Promise.resolve([])
         ]);
 
         const machineMap = new Map();
@@ -315,10 +342,27 @@ router.get('/project/:projectId', authenticate, async (req, res) => {
           worker: l.workerId ? workerMap.get(l.workerId.toString()) || null : null
         }));
 
+        fastCache.set(cacheKey, enriched, 45);
         return res.json(enriched);
       } catch (mErr) {
-        console.warn('Mongoose production logs fetch failed:', mErr);
+        console.warn('Mongoose production logs fetch failed, falling back to Prisma:', mErr);
       }
+    }
+
+    // Fallback: Auto-reconcile orphaned ProductionLogs via Prisma
+    const activeSlabs = await prisma.slab.findMany({
+      where: { projectId: String(projectId) },
+      select: { id: true, name: true, createdAt: true, pieces: { select: { id: true, productName: true } } }
+    });
+    if (activeSlabs.length === 0) {
+      await Promise.all([
+        prisma.productionLog.deleteMany({ where: { projectId: String(projectId) } }).catch(() => {}),
+        prisma.machineLog.deleteMany({ where: { projectId: String(projectId) } }).catch(() => {}),
+        prisma.crate.deleteMany({ where: { projectId: String(projectId) } }).catch(() => {}),
+        prisma.dispatch.deleteMany({ where: { projectId: String(projectId) } }).catch(() => {})
+      ]);
+      fastCache.set(cacheKey, [], 45);
+      return res.json([]);
     }
 
     const logs = await prisma.productionLog.findMany({
@@ -326,6 +370,7 @@ router.get('/project/:projectId', authenticate, async (req, res) => {
       orderBy: { createdAt: 'asc' },
       include: { machine: { select: { name: true } }, worker: { select: { name: true } } }
     });
+    fastCache.set(cacheKey, logs, 45);
     res.json(logs);
   } catch (error) {
     res.status(500).json({ message: 'Server error fetching production logs for project' });
@@ -514,7 +559,7 @@ router.get('/active-out-logs', authenticate, async (req, res) => {
           return availableQty > 0;
         });
 
-        fastCache.set('prod_active_out_logs', activeOutLogs, 15);
+        fastCache.set('prod_active_out_logs', activeOutLogs, 45);
         return res.json(activeOutLogs);
       } catch (mErr) {
         console.warn('Mongoose active OUT logs error, falling back:', mErr);
@@ -564,7 +609,7 @@ router.get('/active-out-logs', authenticate, async (req, res) => {
       return availableQty > 0;
     });
 
-    fastCache.set('prod_active_out_logs', activeOutLogs, 15);
+    fastCache.set('prod_active_out_logs', activeOutLogs, 45);
     res.json(activeOutLogs);
   } catch (error) {
     console.error("Error fetching active OUT logs:", error);
@@ -608,7 +653,7 @@ router.get('/rejected-logs', authenticate, async (req, res) => {
           project: l.projectId ? projectMap.get(l.projectId.toString()) : null
         }));
 
-        fastCache.set('prod_rejected_logs', rejectedLogs, 15);
+        fastCache.set('prod_rejected_logs', rejectedLogs, 45);
         return res.json(rejectedLogs);
       } catch (mErr) {
         console.warn('Mongoose rejected logs error:', mErr);
@@ -627,7 +672,7 @@ router.get('/rejected-logs', authenticate, async (req, res) => {
       new Promise<any[]>((_, reject) => setTimeout(() => reject(new Error('Prisma timeout')), 3000))
     ]).catch(() => []);
 
-    fastCache.set('prod_rejected_logs', rejectedLogs, 15);
+    fastCache.set('prod_rejected_logs', rejectedLogs, 45);
     res.json(rejectedLogs);
   } catch (error) {
     console.error("Error fetching rejected logs:", error);
@@ -1701,6 +1746,7 @@ router.post('/manual-approve-pieces', authenticate, async (req: any, res: any) =
           ]);
         }
 
+        fastCache.invalidate('prod_');
         fastCache.invalidate('slabs_project_');
         fastCache.invalidate('all_projects');
         fastCache.invalidate('dashboard_summary');
@@ -1708,6 +1754,9 @@ router.post('/manual-approve-pieces', authenticate, async (req: any, res: any) =
         fastCache.invalidate('project_hierarchy_v3');
         fastCache.invalidate('vendors_stats');
         fastCache.invalidate('vendor_ledger_');
+        fastCache.invalidate('work_order_chat_maps');
+        fastCache.invalidate('chat_alerts_');
+        fastCache.invalidate('chat_rooms_');
 
         return res.json({
           success: true,
@@ -1907,6 +1956,7 @@ router.post('/manual-approve-pieces', authenticate, async (req: any, res: any) =
     }
 
     // Invalidate caches
+    fastCache.invalidate('prod_');
     fastCache.invalidate('slabs_project_');
     fastCache.invalidate('all_projects');
     fastCache.invalidate('dashboard_summary');
@@ -1914,6 +1964,9 @@ router.post('/manual-approve-pieces', authenticate, async (req: any, res: any) =
     fastCache.invalidate('project_hierarchy_v3');
     fastCache.invalidate('vendors_stats');
     fastCache.invalidate('vendor_ledger_');
+    fastCache.invalidate('work_order_chat_maps');
+    fastCache.invalidate('chat_alerts_');
+    fastCache.invalidate('chat_rooms_');
 
     res.json({
       success: true,
@@ -2107,7 +2160,7 @@ router.get('/approved-logs', authenticate, async (req, res) => {
           project: l.projectId ? projectMap.get(l.projectId.toString()) : null
         }));
 
-        fastCache.set('prod_approved_logs', approvedLogs, 15);
+        fastCache.set('prod_approved_logs', approvedLogs, 60);
         return res.json(approvedLogs);
       } catch (mErr) {
         console.warn('Mongoose approved logs error, falling back:', mErr);
@@ -2126,7 +2179,7 @@ router.get('/approved-logs', authenticate, async (req, res) => {
       new Promise<any[]>((_, reject) => setTimeout(() => reject(new Error('Prisma timeout')), 3000))
     ]).catch(() => []);
 
-    fastCache.set('prod_approved_logs', approvedLogs, 15);
+    fastCache.set('prod_approved_logs', approvedLogs, 60);
     res.json(approvedLogs);
   } catch (error) {
     res.status(500).json({ message: 'Server error fetching approved logs' });
