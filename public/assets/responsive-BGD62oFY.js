@@ -1,1 +1,0 @@
-import{ir as e,yi as t}from"./vendor-mui-Dryl0OKq.js";function n(){let n=t();return{theme:n,isMobile:e(n.breakpoints.down(`sm`)),isTablet:e(n.breakpoints.between(`sm`,`md`)),isCompact:e(n.breakpoints.down(`md`))}}export{n as t};
