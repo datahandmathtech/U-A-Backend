@@ -1,1 +1,0 @@
-import{ar as e,bi as t}from"./vendor-mui-DHVeN9OI.js";function n(){let n=t();return{theme:n,isMobile:e(n.breakpoints.down(`sm`)),isTablet:e(n.breakpoints.between(`sm`,`md`)),isCompact:e(n.breakpoints.down(`md`))}}export{n as t};
